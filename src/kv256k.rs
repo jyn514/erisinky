@@ -655,7 +655,14 @@ impl MoeRouteCfg {
 #[inline]
 fn enc_go<T>(eng: &Engine, e: &Enc, skip: u32, cls: u32, pso: &str, args: &T, grid: (usize, usize, usize), tg: usize) {
     if skip & (1 << cls) != 0 { return; }
-    e.pso(&eng.gpu.pso(pso));
+    let name = if eng.m4_layout && matches!(pso,
+        "k_gemm_sg8" | "k_gemm_sg4" | "k_ctrl_gf" | "k_ctrl_gf4" |
+        "k_wo_post_sg8_hcs" | "k_wo_post_sg4_hcs" |
+        "k_wo_post_sg8" | "k_wo_post_sg4" |
+        "k_lmhead_argmax_sg8" | "k_lmhead_argmax_sg4") {
+        std::borrow::Cow::Owned(format!("{pso}_pair"))
+    } else { std::borrow::Cow::Borrowed(pso) };
+    e.pso(&eng.gpu.pso(&name));
     e.bytes(args, 5);
     e.dispatch(grid, tg);
     e.barrier();
@@ -848,6 +855,7 @@ fn enc_moe_dispatch(
     }
 
     let ntc = if cfg.use_6class { NTC_OPT } else { 4 };
+    let pair_classes = if cfg.use_6class { 4 } else { 2 };
     let gu_cls_6: [(&str, usize); NTC_OPT] = [
         ("k_moe_sg8", 256), ("k_moe_sg4", 128), ("k_moe_sg2", 64), ("k_moe_sg1", 32),
         (if cfg.use_dyn8 { "k_moe_dir_gu_dyn8" } else { "k_moe_dir_gu_dyn4" }, 128), ("k_moe_dir_gu1", 128),
@@ -868,7 +876,8 @@ fn enc_moe_dispatch(
                 wtype: l.gu.ty, nrows: (2 * FF) as u32, k: E as u32, xh_off: d.xgh, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
                 out_off: d.acth, ldo: FF as u32, situ: 1, aw_off: d.aw, beta: eng.situ_beta, lbeta: eng.situ_lbeta,
             };
-            e.pso(&eng.gpu.pso(name));
+            let name = if eng.m4_layout && c < pair_classes { std::borrow::Cow::Owned(format!("{name}_pair")) } else { std::borrow::Cow::Borrowed(name) };
+            e.pso(&eng.gpu.pso(&name));
             e.bytes(&g, 5);
             e.dispatch_indirect(act, (d.ind as usize + c * 4) * 4, tg);
         }
@@ -904,7 +913,8 @@ fn enc_moe_dispatch(
                 wtype: w_ty, nrows: E as u32, k: FF as u32, xh_off: d.acth, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
                 out_off: d.yd, ldo: E as u32, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
             };
-            e.pso(&eng.gpu.pso(name));
+            let name = if eng.m4_layout && c < pair_classes { std::borrow::Cow::Owned(format!("{name}_pair")) } else { std::borrow::Cow::Borrowed(name) };
+            e.pso(&eng.gpu.pso(&name));
             e.bytes(&dn, 5);
             e.dispatch_indirect(act, (d.ind as usize + (ntc + c) * 4) * 4, tg);
         }
@@ -1162,7 +1172,7 @@ impl MoEOptBench {
 /// Directly benchmark 6-class MoE router (`k_moe_route6` + `k_moe_dir_gu/dn_dyn4/8` + `k_moe_sg1/2/4/8`)
 /// + FP16 `CS_POOL` vs baseline 4-class MoE (`k_moe_route4` + FP32 `CS_POOL`) across `batches`.
 pub fn run_bench_moe_opt(eng: &Engine, batches: &[usize], max_mem_gb: Option<f64>) {
-    assert!(eng.hgemm, "run_bench_moe_opt requires M5 fp16 tensor path (hgemm)");
+    assert!(eng.hgemm, "run_bench_moe_opt requires a supported fp16 tensor layout (hgemm)");
     let max_mem = BatchEngine::safe_mem_limit(eng, max_mem_gb);
     let ctx_pos = 63usize; // 2 pages/seq (keeps focus sharply on MoE + FP16 CS, tiny KV RAM!)
     let full_pt_stride = 4usize;
@@ -2500,8 +2510,7 @@ impl<'a> Kv256kPool<'a> {
     }
 
     pub fn try_new(eng: &'a Engine, mut cfg: Kv256kConfig) -> Result<Self, String> {
-        assert!(eng.hgemm, "Kv256kPool requires M5 fp16 tensor path");
-        assert!(!eng.m4_layout, "Kv256kPool has not been validated for the pair-wide tensor layout");
+        assert!(eng.hgemm, "Kv256kPool requires a supported fp16 tensor layout");
         assert!(cfg.page_toks == 64 || cfg.page_toks == 128, "page_toks must be 64 or 128");
         assert!(matches!(cfg.kv_bits, 4 | 3 | 33 | 2), "kv_bits must be 4, 3 (K3V2), 33 (KV3), or 2");
         cfg.max_active_batch = cfg.max_active_batch.max(1);
@@ -6360,7 +6369,7 @@ pub fn run_bench_256k(
     eng: &Engine, tk: &Tokenizer, n_instances: usize, ctx_len: usize,
     top_k_pages: usize, kv_bits: u32, max_mem_gb: Option<f64>,
 ) {
-    assert!(eng.hgemm, "run_bench_256k requires M5 fp16 tensor path");
+    assert!(eng.hgemm, "run_bench_256k requires a supported fp16 tensor layout");
     let kv_bits = match kv_bits {
         4 | 3 | 33 | 2 => kv_bits,
         _ => 3, // default to winning WHT-K3V2 recipe
@@ -7705,6 +7714,44 @@ pub fn run_needle_1m_10m(eng: &Engine, tk: &Tokenizer, top_k_pages: usize, effor
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires INK_TEST_MODEL and a pair-layout Metal GPU"]
+    fn pair_layout_runs_two_sparse_sessions() {
+        let model = std::env::var("INK_TEST_MODEL").expect("INK_TEST_MODEL");
+        let eng = Engine::load(&model, 256);
+        assert!(eng.m4_layout, "requires the pair-wide tensor layout");
+        let toks: Vec<u32> = include_str!("../ref/long.tokens").lines()
+            .take(65).map(|line| line.parse().expect("token ID")).collect();
+        eng.set_tokens(0, &toks[..64]);
+        eng.prepare(65, 64);
+        let cb = eng.gpu.cmd();
+        eng.encode_prefill(&cb, 0, 64, false, false);
+        cb.commit();
+        cb.waitUntilCompleted();
+
+        let cfg = Kv256kConfig {
+            max_active_batch: 2, max_ctx: 256, page_toks: 64, kv_bits: 4,
+            top_k_pages: 4, use_centroids: true, use_wht2_sketch: true,
+            use_tiered_swa: false, swa_inner_fp16: false, use_dc_mean: false,
+            duo: DuoHeadConfig::all_retrieval(), max_mem_bytes: 2usize << 30,
+            sum_pool_pages: 8, hot_full_pages: 40, chunk_cap: 0,
+        };
+        let mut pool = Kv256kPool::try_new(&eng, cfg).expect("pair-layout sparse pool");
+        let mut sessions = [Kv256kSession::new(0), Kv256kSession::new(1)];
+        for session in &mut sessions {
+            pool.load_session_from_engine(session, 64, toks[64]).expect("load prefix");
+        }
+        let (cb, pinned) = pool.upload_and_encode_decode_step(&mut sessions, 0, 0, 1, 0)
+            .expect("encode two sessions");
+        cb.commit();
+        cb.waitUntilCompleted();
+        pool.unpin_pids(&pinned);
+        let predictions = pool.toks[1].contents().as_ptr() as *const i32;
+        let (first, second) = unsafe { (*predictions, *predictions.add(1)) };
+        assert!(first >= 0 && (first as usize) < eng.n_vocab);
+        assert_eq!(first, second);
+    }
 
     fn assert_disjoint(end: u32, ranges: &[(&str, u32, usize)]) {
         for (i, &(na, oa, la)) in ranges.iter().enumerate() {

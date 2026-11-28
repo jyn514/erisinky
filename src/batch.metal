@@ -295,7 +295,7 @@ struct WoPostArgs {
     uint w_lo, w_hi, row_bytes, wtype, nrows, K, xh_off, out_off;
     uint res_off, has_res, layer_slot, max_batch, convw_t_off, B, seq_cs_off, seq_pos_off;
 };
-template <int NSG>
+template <int NSG, bool PAIR = false>
 kernel void k_wo_post_sg(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
                          device float * CS [[buffer(4)]], constant WoPostArgs & a [[buffer(5)]], device const uint * META [[buffer(7)]],
                          uint2 tgq [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
@@ -328,7 +328,23 @@ kernel void k_wo_post_sg(device const uchar * W [[buffer(0)]], device const ucha
     device const uint * seq_cs = META + a.seq_cs_off;
     device const uint * seq_pos = META + a.seq_pos_off;
     device const float * cw = (device const float *) (PB + a.convw_t_off);
-    for (short q = 0; q < 8; ++q) {
+    if (PAIR) {
+        for (short i = 0; i < 32; ++i) {
+            const auto ix = cT.get_multidimensional_index(i);
+            const uint r = r0 + ix[0], t = t0 + ix[1];
+            if (r >= a.nrows || t >= B) continue;
+            const uint tap0 = seq_pos[t] % 3u;
+            const uint tap1 = (tap0 == 2u) ? 0u : (tap0 + 1u);
+            const uint tap2 = (tap1 == 2u) ? 0u : (tap1 + 1u);
+            device float * hb = CS + branch_base + (ulong) seq_cs[t] * (3ul * E);
+            const float y = cT[i];
+            const float h0 = hb[(ulong) tap0 * E + r], h1 = hb[(ulong) tap1 * E + r], h2 = hb[(ulong) tap2 * E + r];
+            hb[(ulong) tap0 * E + r] = y;
+            float o = (y + cw[r] * h0 + cw[E + r] * h1 + cw[2 * E + r] * h2 + cw[3 * E + r] * y) * 0.4472135954999579f;
+            if (a.has_res) o += A[a.res_off + (ulong) t * E + r];
+            A[a.out_off + (ulong) t * E + r] = o;
+        }
+    } else for (short q = 0; q < 8; ++q) {
         const auto ix = cT.get_multidimensional_index(4 * q);
         const uint r = r0 + ix[0], t = t0 + ix[1];
         if (r < a.nrows && t < B) {
@@ -353,6 +369,8 @@ kernel void k_wo_post_sg(device const uchar * W [[buffer(0)]], device const ucha
 }
 template [[host_name("k_wo_post_sg8")]] kernel void k_wo_post_sg<8>(device const uchar *, device const uchar *, device float *, device float *, constant WoPostArgs &, device const uint *, uint2, ushort, ushort);
 template [[host_name("k_wo_post_sg4")]] kernel void k_wo_post_sg<4>(device const uchar *, device const uchar *, device float *, device float *, constant WoPostArgs &, device const uint *, uint2, ushort, ushort);
+template [[host_name("k_wo_post_sg8_pair")]] kernel void k_wo_post_sg<8, true>(device const uchar *, device const uchar *, device float *, device float *, constant WoPostArgs &, device const uint *, uint2, ushort, ushort);
+template [[host_name("k_wo_post_sg4_pair")]] kernel void k_wo_post_sg<4, true>(device const uchar *, device const uchar *, device float *, device float *, constant WoPostArgs &, device const uint *, uint2, ushort, ushort);
 
 // ---- Fused MoE expert sum (half yd) + vectorized SoA ring-indexed recurrent post-conv + residual -> f32 out.
 struct MoeCombPostArgs {
@@ -737,12 +755,13 @@ kernel void k_kvprep_dec_b(device const uchar * PB [[buffer(1)]], device float *
 #endif
 }
 
-// Step 2: k_attn_prefix_h: M5 neural-accelerator GQA-packed FlashDecoding over shared prefix [0..pre_n).
+// Step 2: k_attn_prefix_h: tensor-accelerated GQA-packed FlashDecoding over shared prefix [0..pre_n).
 struct PrefixAttnArgs {
     uint B, pre_n, pre_p0, pre_cap, k_base, v_base, window;
     uint qp_off, rp_off, sink_off, mlo_off, relbias_w, seq_pos_off, pad0, pad1, pad2;
 };
 
+template <bool PAIR = false>
 kernel void k_attn_prefix_h(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], device kv_t * PRE_KV [[buffer(8)]],
                             constant PrefixAttnArgs & a [[buffer(5)]], device const uint * META [[buffer(7)]],
                             uint2 tgp [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
@@ -868,7 +887,9 @@ kernel void k_attn_prefix_h(device const uchar * PB [[buffer(1)]], device float 
             if (lane == 0) sr[j] = ms;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        {
+        if (PAIR) {
+            for (short i = 0; i < 16; ++i) co[i] *= sr[co.get_multidimensional_index(i)[1]];
+        } else {
             const float r0 = sr[cr[0]], r1 = sr[cr[1]], r2 = sr[cr[2]], r3 = sr[cr[3]];
             co[0] *= r0; co[1] *= r0; co[2] *= r0; co[3] *= r0;
             co[4] *= r1; co[5] *= r1; co[6] *= r1; co[7] *= r1;
@@ -888,7 +909,14 @@ kernel void k_attn_prefix_h(device const uchar * PB [[buffer(1)]], device float 
             dst[1] = S[jj] * inv_e8;
         }
     }
-    for (short q = 0; q < 4; ++q) {
+    if (PAIR) for (short i = 0; i < 16; ++i) {
+        const auto ix = co.get_multidimensional_index(i);
+        const uint row = ix[1];
+        if (row < nq) {
+            const uint gr = row0 + row, b_idx = gr / 3, hh = gr % 3, H = g * 3 + hh;
+            A[a.mlo_off + (ulong) (b_idx * NH + H) * (HD + 2) + 2 + ix[0]] = co[i] * inv_e8;
+        }
+    } else for (short q = 0; q < 4; ++q) {
         const uint row = cr[q];
         if (row < nq) {
             const uint gr = row0 + row, b_idx = gr / 3, hh = gr % 3, H = g * 3 + hh;
@@ -897,6 +925,8 @@ kernel void k_attn_prefix_h(device const uchar * PB [[buffer(1)]], device float 
         }
     }
 }
+template [[host_name("k_attn_prefix_h")]] kernel void k_attn_prefix_h<false>(device const uchar *, device float *, device kv_t *, constant PrefixAttnArgs &, device const uint *, uint2, ushort, ushort);
+template [[host_name("k_attn_prefix_h_pair")]] kernel void k_attn_prefix_h<true>(device const uchar *, device float *, device kv_t *, constant PrefixAttnArgs &, device const uint *, uint2, ushort, ushort);
 
 // Step 3: k_attn_suffix_paged_b: attend to private paged suffix [suf_first .. suf] and merge with (M_pre, L_pre, O_pre).
 kernel void k_attn_suffix_paged_b(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], device kv_t * KV [[buffer(3)]],
@@ -1031,7 +1061,7 @@ struct LmHeadArgs {
     uint B, nvch, vstart, vcount;
 };
 
-template <int NSG>
+template <int NSG, bool PAIR = false>
 kernel void k_lmhead_argmax_sg(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant LmHeadArgs & a [[buffer(5)]],
                                uint2 tgq [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                                ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
@@ -1046,8 +1076,9 @@ kernel void k_lmhead_argmax_sg(device const uchar * W [[buffer(0)]], device floa
     auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(tA0), float>();
     ushort qr[4], qt[4];
     for (short q = 0; q < 4; ++q) { const auto ix = cT.get_multidimensional_index(4 * q); qr[q] = ix[0]; qt[q] = ix[1]; }
-    float bv[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
-    uint  bi[4] = {0x7fffffffu, 0x7fffffffu, 0x7fffffffu, 0x7fffffffu};
+    float bv[32];
+    uint bi[32];
+    for (short i = 0; i < (PAIR ? 32 : 4); ++i) { bv[i] = -INFINITY; bi[i] = 0x7fffffffu; }
     const bool wact = tid < 128;
     const uint widx = tid * 16, rr = widx / HB_K, hp = (widx % HB_K) / 16;
     const ulong wbase = ulong(a.w_hi) << 32 | a.w_lo;
@@ -1069,7 +1100,16 @@ kernel void k_lmhead_argmax_sg(device const uchar * W [[buffer(0)]], device floa
             threadgroup_barrier(mem_flags::mem_threadgroup);
             buf ^= 1;
         }
-        if (on) {
+        if (on && PAIR) {
+            for (short i = 0; i < 32; ++i) {
+                const auto ix = cT.get_multidimensional_index(i);
+                const uint idx = r0 + ix[0];
+                if (idx < a.n_vocab) {
+                    const float v = cT[i];
+                    if (v > bv[i] || (v == bv[i] && idx < bi[i])) { bv[i] = v; bi[i] = idx; }
+                }
+            }
+        } else if (on) {
             for (short q = 0; q < 4; ++q) {
                 const uint r_lo = r0 + qr[q], r_hi = r_lo + 32;
                 for (int e = 0; e < 4; e++) {
@@ -1090,8 +1130,9 @@ kernel void k_lmhead_argmax_sg(device const uchar * W [[buffer(0)]], device floa
     if (!on) return;
     for (int tt = 0; tt < nt; tt++) {
         float lv = -INFINITY; uint li = 0x7fffffffu;
-        for (short q = 0; q < 4; ++q) {
-            if (qt[q] == tt && (bv[q] > lv || (bv[q] == lv && bi[q] < li))) { lv = bv[q]; li = bi[q]; }
+        for (short q = 0; q < (PAIR ? 32 : 4); ++q) {
+            const uint token = PAIR ? cT.get_multidimensional_index(q)[1] : qt[q];
+            if (token == tt && (bv[q] > lv || (bv[q] == lv && bi[q] < li))) { lv = bv[q]; li = bi[q]; }
         }
         const float mv = simd_max(lv);
         const uint mi = simd_min(lv == mv ? li : 0x7fffffffu);
@@ -1104,6 +1145,8 @@ kernel void k_lmhead_argmax_sg(device const uchar * W [[buffer(0)]], device floa
 }
 template [[host_name("k_lmhead_argmax_sg8")]] kernel void k_lmhead_argmax_sg<8>(device const uchar *, device float *, constant LmHeadArgs &, uint2, ushort, ushort, ushort);
 template [[host_name("k_lmhead_argmax_sg4")]] kernel void k_lmhead_argmax_sg<4>(device const uchar *, device float *, constant LmHeadArgs &, uint2, ushort, ushort, ushort);
+template [[host_name("k_lmhead_argmax_sg8_pair")]] kernel void k_lmhead_argmax_sg<8, true>(device const uchar *, device float *, constant LmHeadArgs &, uint2, ushort, ushort, ushort);
+template [[host_name("k_lmhead_argmax_sg4_pair")]] kernel void k_lmhead_argmax_sg<4, true>(device const uchar *, device float *, constant LmHeadArgs &, uint2, ushort, ushort, ushort);
 
 struct ArgmaxBatchArgs { uint part_off, nvch, out_base, pad; };
 kernel void k_argmax_batch(device float * A [[buffer(2)]], constant ArgmaxBatchArgs & a [[buffer(5)]], device int * toks [[buffer(6)]],
@@ -1533,6 +1576,7 @@ struct PackedAttnArgs {
     uint pool_cap, slot_idx, is_swa, pt_stride, pt_mod;
     uint pt_off, qtiles_off, qp_off, rp_off, sink_off, gate_off, out_off, relbias_w, pad0, pad1, pad2;
 };
+template <bool PAIR = false>
 kernel void k_packed_attn_h(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], device kv_t * KV [[buffer(3)]],
                             constant PackedAttnArgs & a [[buffer(5)]], device const uint * META [[buffer(7)]],
                             uint2 tgp [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
@@ -1613,7 +1657,9 @@ kernel void k_packed_attn_h(device const uchar * PB [[buffer(1)]], device float 
             if (lane == 0) sr[j] = ms;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        {
+        if (PAIR) {
+            for (short i = 0; i < 16; ++i) co[i] *= sr[co.get_multidimensional_index(i)[1]];
+        } else {
             const float r0 = sr[cr[0]], r1 = sr[cr[1]], r2 = sr[cr[2]], r3 = sr[cr[3]];
             co[0] *= r0; co[1] *= r0; co[2] *= r0; co[3] *= r0;
             co[4] *= r1; co[5] *= r1; co[6] *= r1; co[7] *= r1;
@@ -1627,7 +1673,15 @@ kernel void k_packed_attn_h(device const uchar * PB [[buffer(1)]], device float 
     for (short jj = 0; jj < 4; jj++) { if (lane == 0) sr[jj * 8 + sg] = 1.0f / S[jj]; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     device half * out = (device half *) (A + a.out_off);
-    for (short q = 0; q < 4; ++q) {
+    if (PAIR) for (short i = 0; i < 16; ++i) {
+        const auto ix = co.get_multidimensional_index(i);
+        const uint row = ix[1];
+        if (row < nq) {
+            const ulong o = (ulong) (t0 + row) * (NH * HD) + h * HD + ix[0];
+            const float gt = float(((device const half *) (A + a.gate_off))[o]);
+            ((device half *) (A + a.out_off))[o] = half(co[i] * sr[row] / (1.0f + exp(-gt)));
+        }
+    } else for (short q = 0; q < 4; ++q) {
         const uint row = cr[q];
         if (row < nq) {
             const ulong o = (ulong) (t0 + row) * (NH * HD) + h * HD + cd[q];
@@ -1637,6 +1691,8 @@ kernel void k_packed_attn_h(device const uchar * PB [[buffer(1)]], device float 
         }
     }
 }
+template [[host_name("k_packed_attn_h")]] kernel void k_packed_attn_h<false>(device const uchar *, device float *, device kv_t *, constant PackedAttnArgs &, device const uint *, uint2, ushort, ushort);
+template [[host_name("k_packed_attn_h_pair")]] kernel void k_packed_attn_h<true>(device const uchar *, device float *, device kv_t *, constant PackedAttnArgs &, device const uint *, uint2, ushort, ushort);
 
 struct OutMixGatherArgs {
     uint nS, S, s_off[6];

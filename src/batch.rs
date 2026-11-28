@@ -1,6 +1,6 @@
 //! High-throughput multi-sequence batched inference engine:
 //! - Paged KV cache (KV_BLK = 32 tokens/page, 64-bit safe addressing, SWA 33-page ring recycling)
-//! - Shared-prefix zero-copy KV cache + M5 neural-accelerator GQA-packed FlashDecoding cascade attention
+//! - Shared-prefix zero-copy KV cache + tensor-accelerated GQA-packed FlashDecoding cascade attention
 //! - Packed multi-prompt batched prefill directly into the paged KV cache
 //! - 4-class MoE routing (sg8 / sg4 / direct-2 / direct-1) + fused wo/MoE post-conv & state update
 //! - Fused register-argmax lm_head (zero logits buffer) & vocab-sliced GPU top-k/top-p sampler
@@ -501,8 +501,7 @@ impl<'a> BatchEngine<'a> {
         eng: &'a Engine, max_batch: usize, max_ctx: usize,
         init_swa_pages: usize, init_full_pages: usize, need_slice: bool, max_mem_bytes: usize,
     ) -> Result<BatchEngine<'a>, String> {
-        assert!(eng.hgemm, "batched engine requires the M5 fp16 tensor path (hgemm)");
-        assert!(!eng.m4_layout, "batched engine has not been validated for the pair-wide tensor layout");
+        assert!(eng.hgemm, "batched engine requires a supported fp16 tensor layout (hgemm)");
         let max_batch = max_batch.max(1);
         let max_full_blks = max_ctx.div_ceil(KV_BLK).max(1);
         let da = DecodeArena::new(max_batch, eng.n_vocab, need_slice, false);
@@ -592,7 +591,7 @@ impl<'a> BatchEngine<'a> {
     pub(crate) fn free_cs(&mut self, slot: u32) { self.free_cs_slots.push(slot); }
 
     /// Prefill a shared prefix ONCE using Engine's fast prefill path, copy its K/V into contiguous guard-padded
-    /// prefix buffers for M5 neural-accelerator cascade attention, and save its conv state.
+    /// prefix buffers for tensor-accelerated cascade attention, and save its conv state.
     pub fn set_prefix(&mut self, prefix_toks: &[u32]) -> (u32, Duration) {
         assert!(!prefix_toks.is_empty());
         let p_len = prefix_toks.len();
@@ -711,7 +710,13 @@ impl<'a> BatchEngine<'a> {
     #[inline]
     pub(crate) fn go<T>(&self, e: &Enc, cls: u32, pso: &str, args: &T, grid: (usize, usize, usize), tg: usize) {
         if self.skip.get() & (1 << cls) != 0 { return; }
-        e.pso(&self.eng.gpu.pso(pso));
+        let name = if self.eng.m4_layout && matches!(pso,
+            "k_gemm_sg8" | "k_gemm_sg4" | "k_ctrl_gf" | "k_ctrl_gf4" |
+            "k_wo_post_sg8" | "k_wo_post_sg4" | "k_attn_prefix_h" |
+            "k_packed_attn_h" | "k_lmhead_argmax_sg8" | "k_lmhead_argmax_sg4") {
+            std::borrow::Cow::Owned(format!("{pso}_pair"))
+        } else { std::borrow::Cow::Borrowed(pso) };
+        e.pso(&self.eng.gpu.pso(&name));
         e.bytes(args, 5);
         e.dispatch(grid, tg);
         e.barrier();
@@ -845,7 +850,8 @@ impl<'a> BatchEngine<'a> {
                     wtype: l.gu.ty, nrows: (2 * FF) as u32, k: E as u32, xh_off: d.xgh, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
                     out_off: d.acth, ldo: FF as u32, situ: 1, aw_off: d.aw, beta: self.eng.situ_beta, lbeta: self.eng.situ_lbeta,
                 };
-                e.pso(&self.eng.gpu.pso(name));
+                let name = if self.eng.m4_layout && c < 2 { std::borrow::Cow::Owned(format!("{name}_pair")) } else { std::borrow::Cow::Borrowed(name) };
+                e.pso(&self.eng.gpu.pso(&name));
                 e.bytes(&g, 5);
                 e.dispatch_indirect(&self.act, (d.ind as usize + c * 4) * 4, tg);
             }
@@ -879,7 +885,8 @@ impl<'a> BatchEngine<'a> {
                     wtype: w_ty, nrows: E as u32, k: FF as u32, xh_off: d.acth, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
                     out_off: d.yd, ldo: E as u32, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
                 };
-                e.pso(&self.eng.gpu.pso(name));
+                let name = if self.eng.m4_layout && c < 2 { std::borrow::Cow::Owned(format!("{name}_pair")) } else { std::borrow::Cow::Borrowed(name) };
+                e.pso(&self.eng.gpu.pso(&name));
                 e.bytes(&dn, 5);
                 e.dispatch_indirect(&self.act, (d.ind as usize + (NTC_B + c) * 4) * 4, tg);
             }
@@ -1097,7 +1104,7 @@ impl<'a> BatchEngine<'a> {
         }
         self.gemm_h(e, C_QKV, &hs, b_len);
 
-        // ---- 3. Slot-major paged decode attention (with M5 neural-accelerator shared-prefix cascade if prefix visible!)
+        // ---- 3. Slot-major paged decode attention (with tensor-accelerated shared-prefix cascade if prefix visible!)
         let (is_swa, slot_idx) = eng.slot_kind[slot];
         let pool_cap = if is_swa { self.pool.swa_cap } else { self.pool.full_cap };
         if is_swa { e.buf(&self.pool.swa, 0, 3); } else { e.buf(&self.pool.full, 0, 3); }
@@ -1123,7 +1130,7 @@ impl<'a> BatchEngine<'a> {
             let pre = self.prefix.as_ref().unwrap();
             // Step 1: K/V conv + ring CS update + paged write + GQA-packed qp/rp
             self.go(e, C_KVPREP, "k_kvprep_dec_b", &pa_base, (b_len, NKV, 1), 128);
-            // Step 2: M5 neural-accelerator GQA-packed shared prefix attention -> pre_mlo
+            // Step 2: tensor-accelerated GQA-packed shared prefix attention -> pre_mlo
             let (pre_buf, pre_n, pre_p0, pre_cap) = if is_swa {
                 (&pre.pre_swa, pre.pre_swa_n, pre.pre_swa_p0, pre.pre_swa_cap)
             } else {
