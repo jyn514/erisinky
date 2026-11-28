@@ -2501,6 +2501,7 @@ impl<'a> Kv256kPool<'a> {
 
     pub fn try_new(eng: &'a Engine, mut cfg: Kv256kConfig) -> Result<Self, String> {
         assert!(eng.hgemm, "Kv256kPool requires M5 fp16 tensor path");
+        assert!(!eng.m4_layout, "Kv256kPool has not been validated for the pair-wide tensor layout");
         assert!(cfg.page_toks == 64 || cfg.page_toks == 128, "page_toks must be 64 or 128");
         assert!(matches!(cfg.kv_bits, 4 | 3 | 33 | 2), "kv_bits must be 4, 3 (K3V2), 33 (KV3), or 2");
         cfg.max_active_batch = cfg.max_active_batch.max(1);

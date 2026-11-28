@@ -905,6 +905,7 @@ kernel void k_attn_bt(device const uchar * PB [[buffer(1)]], device float * A [[
 #define AQ 32
 #define AK 64
 #define AG 96
+template <bool PAIR = false>
 kernel void k_attn_h(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], device kv_t * KV [[buffer(3)]],
                      constant AttnBArgs & a [[buffer(5)]],
                      uint2 tgp [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
@@ -930,9 +931,9 @@ kernel void k_attn_h(device const uchar * PB [[buffer(1)]], device float * A [[b
     auto tv0 = tensor(vbase, dextents<int32_t, 2>(HD, AK), array<int, 2>({1, HD}));
     auto co = mm_pv.template get_destination_cooperative_tensor<decltype(tp), decltype(tv0), float>();
     for (short i = 0; i < 16; ++i) co[i] = 0.0f;
-    // this thread's accumulators: 4 quads of (4 consecutive dims, one query row)
+    // Four-wide layout: 4 quads per thread. Pair layout: 8 pairs spanning two query rows.
     ushort cd[4], cr[4];
-    for (short q = 0; q < 4; ++q) { const auto ix = co.get_multidimensional_index(4 * q); cd[q] = ix[0]; cr[q] = ix[1]; }
+    if (!PAIR) for (short q = 0; q < 4; ++q) { const auto ix = co.get_multidimensional_index(4 * q); cd[q] = ix[0]; cr[q] = ix[1]; }
     // this simdgroup's query rows: j = jj * 8 + sg
     float M[4], S[4];
     for (short jj = 0; jj < 4; jj++) {
@@ -996,7 +997,12 @@ kernel void k_attn_h(device const uchar * PB [[buffer(1)]], device float * A [[b
             if (lane == 0) sr[j] = ms;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        {
+        if (PAIR) {
+            for (short i = 0; i < 16; i += 2) {
+                const uint row = co.get_multidimensional_index(i)[1];
+                co[i] *= sr[row]; co[i + 1] *= sr[row];
+            }
+        } else {
             const float r0 = sr[cr[0]], r1 = sr[cr[1]], r2 = sr[cr[2]], r3 = sr[cr[3]];
             co[0] *= r0; co[1] *= r0; co[2] *= r0; co[3] *= r0;
             co[4] *= r1; co[5] *= r1; co[6] *= r1; co[7] *= r1;
@@ -1010,16 +1016,31 @@ kernel void k_attn_h(device const uchar * PB [[buffer(1)]], device float * A [[b
     for (short jj = 0; jj < 4; jj++) { if (lane == 0) sr[jj * 8 + sg] = 1.0f / S[jj]; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     device half * out = (device half *) (A + a.out_off);
-    for (short q = 0; q < 4; ++q) {
-        const uint row = cr[q];
-        if (row < nq) {
-            const uint o = (t0 + row) * (NH * HD) + h * HD + cd[q];
-            const float4 gt = a.ghalf ? float4(*(device const half4 *) ((device const half *) (A + a.gate_off) + o)) : *(device const float4 *) (A + a.gate_off + o);
-            const float4 v = float4(co[4 * q], co[4 * q + 1], co[4 * q + 2], co[4 * q + 3]) * sr[row] / (1.0f + exp(-gt));
-            *(device half4 *) (out + o) = half4(v);
+    if (PAIR) {
+        for (short i = 0; i < 16; i += 2) {
+            const auto ix = co.get_multidimensional_index(i);
+            const uint d = ix[0], row = ix[1];
+            if (row < nq) {
+                const uint o = (t0 + row) * (NH * HD) + h * HD + d;
+                const float2 gt = a.ghalf ? float2(*(device const half2 *) ((device const half *) (A + a.gate_off) + o)) : *(device const float2 *) (A + a.gate_off + o);
+                const float2 v = float2(co[i], co[i + 1]) * sr[row] / (1.0f + exp(-gt));
+                *(device half2 *) (out + o) = half2(v);
+            }
+        }
+    } else {
+        for (short q = 0; q < 4; ++q) {
+            const uint row = cr[q];
+            if (row < nq) {
+                const uint o = (t0 + row) * (NH * HD) + h * HD + cd[q];
+                const float4 gt = a.ghalf ? float4(*(device const half4 *) ((device const half *) (A + a.gate_off) + o)) : *(device const float4 *) (A + a.gate_off + o);
+                const float4 v = float4(co[4 * q], co[4 * q + 1], co[4 * q + 2], co[4 * q + 3]) * sr[row] / (1.0f + exp(-gt));
+                *(device half4 *) (out + o) = half4(v);
+            }
         }
     }
 }
+template [[host_name("k_attn_h")]] kernel void k_attn_h<false>(device const uchar *, device float *, device kv_t *, constant AttnBArgs &, uint2, ushort, ushort);
+template [[host_name("k_attn_h_pair")]] kernel void k_attn_h<true>(device const uchar *, device float *, device kv_t *, constant AttnBArgs &, uint2, ushort, ushort);
 // accumulator layout probe for k_attn_h's P.V op (same format as k_layout)
 kernel void k_layout_att(device float * A [[buffer(2)]], device kv_t * KV [[buffer(3)]], constant uint & out_off [[buffer(5)]], ushort tid [[thread_index_in_threadgroup]]) {
     threadgroup half sp[AQ * AK];
@@ -1213,7 +1234,7 @@ inline void wstage(device const uchar * wr, uint wtype, uint k0, uint hp, thread
 // Metal sweeps y fastest, so the row tiles of one token tile run together and its X stays cached.
 struct HSeg { uint w_lo, w_hi, row_bytes, wtype, nrows, K, tile_start, xh_off, out_off, ldo, wsrc, hout; };   // hout: half output [T][ldo]
 struct GemmHArgs { uint nseg, T, pad0, pad1; HSeg seg[10]; };
-template <int NSG>
+template <int NSG, bool PAIR = false>
 kernel void k_gemm_sg(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
                       constant GemmHArgs & args [[buffer(5)]], uint2 tgq [[threadgroup_position_in_grid]],
                       ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
@@ -1247,10 +1268,21 @@ kernel void k_gemm_sg(device const uchar * W [[buffer(0)]], device const uchar *
     if (!on) return;
     if (S.hout) {
         device half * yo = (device half *) (A + S.out_off);
-        for (short q = 0; q < 8; ++q) {
-            const auto ix = cT.get_multidimensional_index(4 * q);
-            const uint r = r0 + ix[0], t = t0 + ix[1];
-            if (r < S.nrows && t < T) *(device half4 *) (yo + (ulong) t * S.ldo + r) = half4(float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]));
+        if (PAIR) {
+            for (short i = 0; i < 32; i += 2) {
+                const auto ix = cT.get_multidimensional_index(i);
+                const uint r = r0 + ix[0], t = t0 + ix[1];
+                if (t < T) {
+                    if (r + 1 < S.nrows) *(device half2 *) (yo + (ulong) t * S.ldo + r) = half2(cT[i], cT[i + 1]);
+                    else if (r < S.nrows) yo[(ulong) t * S.ldo + r] = half(cT[i]);
+                }
+            }
+        } else {
+            for (short q = 0; q < 8; ++q) {
+                const auto ix = cT.get_multidimensional_index(4 * q);
+                const uint r = r0 + ix[0], t = t0 + ix[1];
+                if (r < S.nrows && t < T) *(device half4 *) (yo + (ulong) t * S.ldo + r) = half4(float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]));
+            }
         }
         return;
     }
@@ -1259,6 +1291,8 @@ kernel void k_gemm_sg(device const uchar * W [[buffer(0)]], device const uchar *
 }
 template [[host_name("k_gemm_sg8")]] kernel void k_gemm_sg<8>(device const uchar *, device const uchar *, device float *, constant GemmHArgs &, uint2, ushort, ushort);
 template [[host_name("k_gemm_sg4")]] kernel void k_gemm_sg<4>(device const uchar *, device const uchar *, device float *, constant GemmHArgs &, uint2, ushort, ushort);
+template [[host_name("k_gemm_sg8_pair")]] kernel void k_gemm_sg<8, true>(device const uchar *, device const uchar *, device float *, constant GemmHArgs &, uint2, ushort, ushort);
+template [[host_name("k_gemm_sg4_pair")]] kernel void k_gemm_sg<4, true>(device const uchar *, device const uchar *, device float *, constant GemmHArgs &, uint2, ushort, ushort);
 
 // grouped MoE GEMM (contiguous half rows per tile: gathered gate_up input / act rows). grid (tiles, column blocks).
 // situ=1: rows = 32 gate + 32 up of column block y; SiTU * routing weight in registers -> half act [A][FF]. situ=0: half out [A][ldo].
@@ -1266,7 +1300,7 @@ struct MoeGemmHArgs {
     uint w_lo, w_hi, expert_bytes, row_bytes, wtype, nrows, K, xh_off;
     uint tiles_off, ntiles_off, out_off, ldo, situ, aw_off; float beta, lbeta;
 };
-template <int NSG>
+template <int NSG, bool PAIR = false>
 kernel void k_moe_sg(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant MoeGemmHArgs & a [[buffer(5)]],
                      uint2 tgq [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup half sa[2][HB_M * HB_K];
@@ -1301,28 +1335,50 @@ kernel void k_moe_sg(device const uchar * W [[buffer(0)]], device float * A [[bu
     if (!on) return;
     if (!a.situ) {
         device half * yd = (device half *) (A + a.out_off);
-        for (short q = 0; q < 8; ++q) {
-            const auto ix = cT.get_multidimensional_index(4 * q);
-            const uint r = ix[0], t = ts0 + ix[1];
-            if (t < cnt) *(device half4 *) (yd + (ulong) (as0 + t) * a.ldo + cb * HB_M + r) = half4(float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]));
+        if (PAIR) {
+            for (short i = 0; i < 32; i += 2) {
+                const auto ix = cT.get_multidimensional_index(i);
+                const uint r = ix[0], t = ts0 + ix[1];
+                if (t < cnt) *(device half2 *) (yd + (ulong) (as0 + t) * a.ldo + cb * HB_M + r) = half2(cT[i], cT[i + 1]);
+            }
+        } else {
+            for (short q = 0; q < 8; ++q) {
+                const auto ix = cT.get_multidimensional_index(4 * q);
+                const uint r = ix[0], t = ts0 + ix[1];
+                if (t < cnt) *(device half4 *) (yd + (ulong) (as0 + t) * a.ldo + cb * HB_M + r) = half4(float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]));
+            }
         }
         return;
     }
     device half * act = (device half *) (A + a.out_off);
-    for (short q = 0; q < 4; ++q) {
-        const auto ix = cT.get_multidimensional_index(4 * q);          // gate rows r..r+3; quad q+4 holds the matching up rows
-        const uint r = ix[0], t = ts0 + ix[1];
-        if (t < cnt) {
-            const float4 gt = float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]);
-            const float4 up = float4(cT[4 * q + 16], cT[4 * q + 17], cT[4 * q + 18], cT[4 * q + 19]);
-            const float4 su = a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up;
-            const float4 o = (A[a.aw_off + as0 + t] * a.beta) * tanh(gt / a.beta) / (1.0f + exp(-gt)) * su;
-            *(device half4 *) (act + (ulong) (as0 + t) * FF + cb * 32 + r) = half4(o);
+    if (PAIR) {
+        for (short i = 0; i < 32; ++i) {
+            const auto ix = cT.get_multidimensional_index(i);
+            const uint r = ix[0], t = ts0 + ix[1];
+            if (r < 32 && t < cnt) {
+                const float gt = cT[i], up = cT[i + 8];
+                const float su = a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up;
+                act[(ulong) (as0 + t) * FF + cb * 32 + r] = half((A[a.aw_off + as0 + t] * a.beta) * tanh(gt / a.beta) / (1.0f + exp(-gt)) * su);
+            }
+        }
+    } else {
+        for (short q = 0; q < 4; ++q) {
+            const auto ix = cT.get_multidimensional_index(4 * q);          // gate rows r..r+3; quad q+4 holds the matching up rows
+            const uint r = ix[0], t = ts0 + ix[1];
+            if (t < cnt) {
+                const float4 gt = float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]);
+                const float4 up = float4(cT[4 * q + 16], cT[4 * q + 17], cT[4 * q + 18], cT[4 * q + 19]);
+                const float4 su = a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up;
+                const float4 o = (A[a.aw_off + as0 + t] * a.beta) * tanh(gt / a.beta) / (1.0f + exp(-gt)) * su;
+                *(device half4 *) (act + (ulong) (as0 + t) * FF + cb * 32 + r) = half4(o);
+            }
         }
     }
 }
 template [[host_name("k_moe_sg8")]] kernel void k_moe_sg<8>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
 template [[host_name("k_moe_sg4")]] kernel void k_moe_sg<4>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
+template [[host_name("k_moe_sg8_pair")]] kernel void k_moe_sg<8, true>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
+template [[host_name("k_moe_sg4_pair")]] kernel void k_moe_sg<4, true>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
 
 // ---- loop controllers, gain/forget GEMM with the apply fused into the epilogue (fp16 path).
 // TG = (128-token tile, job, 32-channel block): rows = 32 gain + 32 forget rows of the block, K = 64 (the controller state g, half).
@@ -1330,7 +1386,7 @@ template [[host_name("k_moe_sg4")]] kernel void k_moe_sg<4>(device const uchar *
 // written once; the gain / forget pre-activations never touch memory. grid (T/128, njobs * E/32), 256 threads.
 struct CtrlGfJob { uint gain_w, forget_w, gh_off, u_off, m_off, raw_off, pad0, pad1; };
 struct CtrlGfArgs { uint T, njobs, pad0, pad1; CtrlGfJob job[4]; };
-template <int NSG>
+template <int NSG, bool PAIR = false>
 kernel void k_ctrl_gf_t(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], constant CtrlGfArgs & a [[buffer(5)]],
                         uint2 tgq [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup half sa[2][HB_M * HB_K];
@@ -1356,20 +1412,34 @@ kernel void k_ctrl_gf_t(device const uchar * PB [[buffer(1)]], device float * A 
     if (!on) return;
     { auto sx = tX.slice(0, 0); mm.run(sx, tA0, cT); }
     { auto sx = tX.slice(32, 0); mm.run(sx, tA1, cT); }
-    for (short q = 0; q < 4; ++q) {
-        const auto ix = cT.get_multidimensional_index(4 * q);
-        const uint r = ix[0], t = t0 + ix[1];
-        if (t < a.T) {
-            const uint o = t * E + cb * 32 + r;
-            const float4 gn = float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]);
-            const float4 fg = float4(cT[4 * q + 16], cT[4 * q + 17], cT[4 * q + 18], cT[4 * q + 19]);
-            const float4 u = *(device const float4 *) (A + J.u_off + o), m = *(device const float4 *) (A + J.m_off + o);
-            *(device float4 *) (A + J.raw_off + o) = u - tanh(fg) * u + tanh(gn) * m;
+    if (PAIR) {
+        for (short i = 0; i < 32; ++i) {
+            const auto ix = cT.get_multidimensional_index(i);
+            const uint r = ix[0], t = t0 + ix[1];
+            if (r < 32 && t < a.T) {
+                const uint o = t * E + cb * 32 + r;
+                const float gn = cT[i], fg = cT[i + 8], u = A[J.u_off + o], m = A[J.m_off + o];
+                A[J.raw_off + o] = u - tanh(fg) * u + tanh(gn) * m;
+            }
+        }
+    } else {
+        for (short q = 0; q < 4; ++q) {
+            const auto ix = cT.get_multidimensional_index(4 * q);
+            const uint r = ix[0], t = t0 + ix[1];
+            if (t < a.T) {
+                const uint o = t * E + cb * 32 + r;
+                const float4 gn = float4(cT[4 * q], cT[4 * q + 1], cT[4 * q + 2], cT[4 * q + 3]);
+                const float4 fg = float4(cT[4 * q + 16], cT[4 * q + 17], cT[4 * q + 18], cT[4 * q + 19]);
+                const float4 u = *(device const float4 *) (A + J.u_off + o), m = *(device const float4 *) (A + J.m_off + o);
+                *(device float4 *) (A + J.raw_off + o) = u - tanh(fg) * u + tanh(gn) * m;
+            }
         }
     }
 }
 template [[host_name("k_ctrl_gf")]] kernel void k_ctrl_gf_t<8>(device const uchar *, device float *, constant CtrlGfArgs &, uint2, ushort, ushort);
 template [[host_name("k_ctrl_gf4")]] kernel void k_ctrl_gf_t<4>(device const uchar *, device float *, constant CtrlGfArgs &, uint2, ushort, ushort);
+template [[host_name("k_ctrl_gf_pair")]] kernel void k_ctrl_gf_t<8, true>(device const uchar *, device float *, constant CtrlGfArgs &, uint2, ushort, ushort);
+template [[host_name("k_ctrl_gf4_pair")]] kernel void k_ctrl_gf_t<4, true>(device const uchar *, device float *, constant CtrlGfArgs &, uint2, ushort, ushort);
 // accumulator layout probe for the kernels above: out[tid * 64 + i] = (row << 16 | token) of element i, out[tid * 64 + 63] = capacity
 kernel void k_layout_sg(device float * A [[buffer(2)]], constant uint & out_off [[buffer(5)]], ushort tid [[thread_index_in_threadgroup]]) {
     threadgroup half sa[HB_M * HB_K];

@@ -51,6 +51,62 @@ struct Tier {
     plan: RefCell<Vec<Chunk>>, execs: RefCell<Vec<ExecPlan>>, loaded: Cell<usize>,
     pub read_bytes: Cell<u64>, pub read_time: Cell<std::time::Duration>, unaligned: Cell<bool>,
 }
+
+#[cfg(test)]
+mod m4_prefill_tests {
+    use super::Engine;
+    use objc2_metal::MTLCommandBuffer;
+
+    #[test]
+    #[ignore = "requires INK_TEST_MODEL and a pair-layout Metal GPU"]
+    fn pair_prefill_is_closer_to_decode_than_fallback() {
+        let model = std::env::var("INK_TEST_MODEL").expect("INK_TEST_MODEL");
+        let mut eng = Engine::load(&model, 4096);
+        assert!(eng.m4_layout, "requires the pair-wide tensor layout");
+        let toks: Vec<u32> = include_str!("../ref/long.tokens").lines()
+            .map(|line| line.parse().expect("token ID")).collect();
+
+        let probabilities = |v: &[f32]| {
+            let max = v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exp: Vec<f64> = v.iter().map(|&x| ((x - max) as f64).exp()).collect();
+            let sum: f64 = exp.iter().sum();
+            exp.into_iter().map(|x| x / sum).collect::<Vec<_>>()
+        };
+
+        for n in [65, 256, 777] {
+            let mut prefill = |fast: bool| {
+                eng.release_batch();
+                eng.hgemm = fast;
+                eng.reset();
+                eng.set_tokens(0, &toks[..n]);
+                eng.prepare(n, n);
+                let cb = eng.gpu.cmd();
+                eng.encode_prefill(&cb, 0, n, true, false);
+                cb.commit();
+                cb.waitUntilCompleted();
+                probabilities(eng.logits())
+            };
+            let fast = prefill(true);
+            let slow = prefill(false);
+            eng.release_batch();
+            eng.reset();
+            eng.set_tokens(0, &toks[..n]);
+            eng.reserve(n + 1, true);
+            for pos in 0..n {
+                let cb = eng.gpu.cmd();
+                eng.encode_step(&cb, pos, pos + 1 == n, false);
+                cb.commit();
+                cb.waitUntilCompleted();
+            }
+            let reference = probabilities(eng.logits());
+            let kl = |got: &[f64]| reference.iter().zip(got).filter(|(p, _)| **p > 0.0)
+                .map(|(p, q)| p * (p / q.max(1e-300)).ln()).sum::<f64>();
+            let (fast_kl, slow_kl) = (kl(&fast), kl(&slow));
+            eprintln!("{n} tokens: pair KL {fast_kl:.6}, fallback KL {slow_kl:.6} against decode");
+            assert!(fast_kl.is_finite() && fast_kl < slow_kl);
+        }
+    }
+}
 #[derive(Clone, Copy)]
 struct Chunk { exec: usize, kind: usize, i: usize, c0: usize, c1: usize, round: usize, off: usize, sp0: usize, ns: usize, kps: usize }
 /// how one layer execution's keys are divided: file chunks cover the splits before `b`, the hot ring the `ns` splits from `sp0`
@@ -83,7 +139,7 @@ pub const KERNELS: &[&str] = &[
     "k_embed", "k_mix", "k_mv", "k_ctrl_down", "k_ctrl_apply", "k_attn", "k_attn_combine",
     "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2",
     "k_topk", "k_norm",
-    "k_gemm", "k_moe_gemm", "k_gemm_t", "k_moe_gemm_t", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_b", "k_attn_bt", "k_ctrl_apply_b", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_moe_sg8", "k_moe_sg4", "k_ctrl_gf", "k_ctrl_gf4", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_kvcopy", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
+    "k_gemm", "k_moe_gemm", "k_gemm_t", "k_moe_gemm_t", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_b", "k_attn_bt", "k_ctrl_apply_b", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_moe_sg8", "k_moe_sg4", "k_ctrl_gf", "k_ctrl_gf4", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_gemm_sg8_pair", "k_gemm_sg4_pair", "k_moe_sg8_pair", "k_moe_sg4_pair", "k_ctrl_gf_pair", "k_ctrl_gf4_pair", "k_attn_h_pair", "k_kvcopy", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
     "k_touch",
     "k_moe_route4", "k_moe_dir_gu1", "k_moe_dir_gu2", "k_moe_dir_dn1", "k_moe_dir_dn2",
     "k_wo_post_sg8", "k_wo_post_sg4", "k_moe_comb_post_b", "k_p0_bridge_sg8", "k_p0_bridge_sg4",
@@ -636,7 +692,7 @@ pub struct Engine {
     pub(crate) loops: Vec<LoopW>,
     pub(crate) tok_embd: QW, pub(crate) tok_norm: u32, pub(crate) output: QW, pub(crate) output_norm: u32, pub(crate) output_res_query: u32,
     pub ar: Arena,
-    pub kv8: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pub tensor: bool, pub hgemm: bool, sep_comb: bool, pub(crate) sep_topk: bool,
+    pub kv8: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pub tensor: bool, pub hgemm: bool, pub m4_layout: bool, sep_comb: bool, pub(crate) sep_topk: bool,
     /// last-layer tail mode of the prefill (dev tools switch it off to profile full layers)
     pub tail: std::cell::Cell<bool>,
     pub skip: std::cell::Cell<u32>,
@@ -817,7 +873,7 @@ impl Engine {
             softcap: g.f(&a("final_logit_softcapping")) as f32,
             g, gpu, w, pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
             swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), verify_buf: RefCell::new(None), dn_q4: RefCell::new(None), verify_moe: std::cell::Cell::new(VerifyMoeOpt::exact()), loopcd: std::cell::Cell::new(crate::loopcd::LoopCdCfg::off()), loopcd_buf: RefCell::new(None), ws_bridge: RefCell::new(None), ws_harvest: RefCell::new(None), think_steer: RefCell::new(None), think_steer_l17: RefCell::new(None), think_steer_l17_all_pass: std::cell::Cell::new(false), think_steer_scales: std::cell::Cell::new([0.0; 8]), think_steer_cfg: std::cell::Cell::new(ThinkSteerCfg::default()), pb_orig: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
-            ar, kv8, kvb, ba: Default::default(), chunk, tensor: std::env::var("INK_NO_TENSOR").is_err(),
+            ar, kv8, kvb, ba: Default::default(), chunk, tensor: std::env::var("INK_NO_TENSOR").is_err(), m4_layout: false,
             hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
@@ -831,12 +887,14 @@ impl Engine {
         };
         let mut eng = eng;
         eng.ensure_batch(64);
-        let ok = !eng.hgemm || eng.layout_ok();
+        let layout = if eng.hgemm { eng.layout_kind() } else { 0 };
         eng.release_batch();
-        if !ok {
+        if eng.hgemm && layout == 0 {
             eprintln!("[inkling] unexpected tensor accumulator layout on this GPU/OS: using the slower prefill path");
             eng.hgemm = false;
         }
+        eng.m4_layout = layout == 2;
+        if eng.m4_layout { eprintln!("[inkling] pair-wide tensor layout: using optimized prefill path"); }
         if std::env::var("INK_NO_WARM").is_err() { eng.warm(); }
         eng
     }
@@ -2269,9 +2327,10 @@ impl Engine {
         };
         [cls(0), cls(1)]
     }
-    /// The register epilogues of the fp16 kernels assume how the tensor ops spread their accumulators over threads
-    /// (see the comment above k_gemm_sg in prefill.metal).
-    fn layout_ok(&self) -> bool {
+    /// The fp16 register epilogues support two observed cooperative-tensor layouts.
+    /// Return 1 for the original four-wide layout, 2 for the pair-wide layout, or 0 for neither.
+    fn layout_kind(&self) -> u8 {
+        let (mut four, mut pair) = (true, true);
         {
             let out_off = self.ba.get().yd;
             let cb = self.gpu.cmd();
@@ -2282,13 +2341,20 @@ impl Engine {
             e.end(); cb.commit(); cb.waitUntilCompleted();
             let o = unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const i32).add(out_off as usize), 32 * 64) };
             for t in 0..32 {
-                if o[t * 64 + 63] != 32 { return false; }
+                if o[t * 64 + 63] != 32 { return 0; }
                 let rt = |i: usize| (o[t * 64 + i] >> 16, o[t * 64 + i] & 0xffff);
+                let (pr, pt) = rt(0);
+                if pr < 0 || pr >= 8 || pt < 0 || pt >= 8 { pair = false; }
+                for i in 0..32 {
+                    let row = pr + ((i % 16) / 2 * 8 + i % 2) as i32;
+                    let tok = pt + if i >= 16 { 8 } else { 0 };
+                    if rt(i) != (row, tok) { pair = false; }
+                }
                 for q in 0..8 {
                     let (r0, t0) = rt(4 * q);
-                    if o[t * 64 + 4 * q] < 0 || r0 % 4 != 0 || t0 >= 16 { return false; }
-                    for e in 1..4 { if rt(4 * q + e) != (r0 + e as i32, t0) { return false; } }
-                    if q < 4 && (r0 >= 32 || rt(4 * q + 16) != (r0 + 32, t0)) { return false; }
+                    if o[t * 64 + 4 * q] < 0 || r0 % 4 != 0 || t0 >= 16 { four = false; }
+                    for e in 1..4 { if rt(4 * q + e) != (r0 + e as i32, t0) { four = false; } }
+                    if q < 4 && (r0 >= 32 || rt(4 * q + 16) != (r0 + 32, t0)) { four = false; }
                 }
             }
         }
@@ -2303,15 +2369,23 @@ impl Engine {
             e.end(); cb.commit(); cb.waitUntilCompleted();
             let o = unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const i32).add(out_off as usize), 256 * 64) };
             for t in 0..256 {
-                if o[t * 64 + 63] != 16 { return false; }
+                if o[t * 64 + 63] != 16 { return 0; }
+                let at = |i: usize| (o[t * 64 + i] >> 16, o[t * 64 + i] & 0xffff);
+                let (pd, pr) = at(0);
+                if pd < 0 || pd >= 32 || pr < 0 || pr >= 16 { pair = false; }
+                for i in 0..16 {
+                    let dim = pd + ((i % 8) / 2 * 32 + i % 2) as i32;
+                    let row = pr + if i >= 8 { 16 } else { 0 };
+                    if at(i) != (dim, row) { pair = false; }
+                }
                 for q in 0..4 {
                     let (d0, r0) = (o[t * 64 + 4 * q] >> 16, o[t * 64 + 4 * q] & 0xffff);
-                    if o[t * 64 + 4 * q] < 0 || d0 % 4 != 0 { return false; }
-                    for e in 1..4 { if o[t * 64 + 4 * q + e] != ((d0 + e as i32) << 16 | r0) { return false; } }
+                    if o[t * 64 + 4 * q] < 0 || d0 % 4 != 0 { four = false; }
+                    for e in 1..4 { if o[t * 64 + 4 * q + e] != ((d0 + e as i32) << 16 | r0) { four = false; } }
                 }
             }
         }
-        true
+        if four { 1 } else if pair { 2 } else { 0 }
     }
     pub fn token_at(&self, i: usize) -> u32 { unsafe { *(self.toks.contents().as_ptr() as *const i32).add(i) as u32 } }
     pub fn logits(&self) -> &[f32] {
@@ -2537,7 +2611,8 @@ impl Engine {
                             wtype: l.dn.ty, nrows: E as u32, k: FF as u32, xh_off: b.acth, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
                             out_off: b.yd, ldo: E as u32, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
                         } };
-                        e.pso(&self.gpu.pso(name)); e.bytes(&g, 5);
+                        let kernel = if self.m4_layout { format!("{name}_pair") } else { name.to_string() };
+                        e.pso(&self.gpu.pso(&kernel)); e.bytes(&g, 5);
                         e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + which * 4 * NTC + c * 4) * 4, *tg);
                     }
                     e.barrier();
@@ -2761,7 +2836,11 @@ impl Engine {
         }
     }
 
-    pub fn attach_persona(&self, hook: crate::persona::PersonaHook) {
+    pub fn attach_persona(&mut self, hook: crate::persona::PersonaHook) {
+        if self.m4_layout && self.hgemm {
+            self.release_batch();
+            self.hgemm = false;
+        }
         *self.persona.borrow_mut() = Some(hook);
     }
     pub fn set_persona_blend(&self, mix: f32, strength: f32, parts: crate::persona::PersonaParts) {
@@ -3349,8 +3428,8 @@ impl Engine {
                 ga.job[i] = CtrlGfJob { gain_w: lw.gain[c], forget_w: lw.forget[c], gh_off: b.gh[c], u_off: u, m_off: m, raw_off: b.gain_o[c], pad: [0; 2] };
             }
             if t <= 8 { self.go(e, C_CTRLA, "k_ctrl_gf_verify", &ga, (E / 32, jobs.len(), 1), 256); }
-            else if t > 64 { self.go(e, C_CTRLA, "k_ctrl_gf", &ga, (t.div_ceil(128), jobs.len() * (E / 32), 1), 256); }
-            else { self.go(e, C_CTRLA, "k_ctrl_gf4", &ga, (1, jobs.len() * (E / 32), 1), 128); }
+            else if t > 64 { self.go(e, C_CTRLA, if self.m4_layout { "k_ctrl_gf_pair" } else { "k_ctrl_gf" }, &ga, (t.div_ceil(128), jobs.len() * (E / 32), 1), 256); }
+            else { self.go(e, C_CTRLA, if self.m4_layout { "k_ctrl_gf4_pair" } else { "k_ctrl_gf4" }, &ga, (1, jobs.len() * (E / 32), 1), 128); }
         } else {
             let down: Vec<GSeg> = jobs.iter().map(|&(c, _, _, _, _)| pb(lw.down[c], 64, (2 * E) as u32, b.cat_u[c], b.cat_m[c], b.ctrlg[c])).collect();
             self.gemm(e, C_CTRLD, &down, t);
@@ -3436,8 +3515,8 @@ impl Engine {
         let mut a = GemmHArgs { nseg: segs.len() as u32, t: t as u32, ..Default::default() };
         let mut tiles = 0u32;
         for (i, sg) in segs.iter().enumerate() { a.seg[i] = *sg; a.seg[i].tile_start = tiles; tiles += sg.nrows.div_ceil(64); }
-        if t > 64 { self.go(e, cls, "k_gemm_sg8", &a, (t.div_ceil(128), tiles as usize, 1), 256); }
-        else { self.go(e, cls, "k_gemm_sg4", &a, (1, tiles as usize, 1), 128); }
+        if t > 64 { self.go(e, cls, if self.m4_layout { "k_gemm_sg8_pair" } else { "k_gemm_sg8" }, &a, (t.div_ceil(128), tiles as usize, 1), 256); }
+        else { self.go(e, cls, if self.m4_layout { "k_gemm_sg4_pair" } else { "k_gemm_sg4" }, &a, (1, tiles as usize, 1), 128); }
     }
     pub(crate) fn hseg(w: &QW, xh: u32, out: u32) -> HSeg {
         HSeg { w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty, nrows: w.rows, k: w.k, xh_off: xh, out_off: out, ldo: w.rows, ..Default::default() }
@@ -3704,7 +3783,7 @@ impl Engine {
         if hatt {
             let ah = AttnBArgs { t: nn_, p0: (p0 + ts) as u32, qp_off: sh(b.qp, NH * HD / 2), rp_off: sh(b.rp, NH * NREL), sink_off: sh(b.sink, NH),
                                  gate_off: sh(b.gate, if qgh { NH * HD / 2 } else { NH * HD }), out_off: sh(b.agh, NH * HD / 2), ghalf: qgh as u32, ..aa };
-            self.go(e, C_ATTN, "k_attn_h", &ah, (n.div_ceil(32), NH, 1), 256);
+            self.go(e, C_ATTN, if self.m4_layout { "k_attn_h_pair" } else { "k_attn_h" }, &ah, (n.div_ceil(32), NH, 1), 256);
         }
         else if self.tensor { self.go(e, C_ATTN, "k_attn_bt", &aa, (t.div_ceil(32), NH, 1), 256); }
         else { self.go(e, C_ATTN, "k_attn_b", &aa, (t.div_ceil(8), NKV, 1), 128); }
@@ -3799,7 +3878,8 @@ impl Engine {
                             wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, xh_off: b.xgh, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
                             out_off: b.acth, ldo: FF as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
                         };
-                        e.pso(&self.gpu.pso(name)); e.bytes(&g, 5);
+                        let kernel = if self.m4_layout { format!("{name}_pair") } else { name.to_string() };
+                        e.pso(&self.gpu.pso(&kernel)); e.bytes(&g, 5);
                         e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + c * 4) * 4, *tg);
                     }
                     e.barrier();
@@ -3812,7 +3892,8 @@ impl Engine {
                         wtype: l.dn.ty, nrows: es, k: FF as u32, xh_off: b.acth, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
                         out_off: b.yd, ldo: es, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
                     };
-                    e.pso(&self.gpu.pso(name)); e.bytes(&d, 5);
+                    let kernel = if self.m4_layout { format!("{name}_pair") } else { name.to_string() };
+                    e.pso(&self.gpu.pso(&kernel)); e.bytes(&d, 5);
                     e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + 4 * NTC + c * 4) * 4, *tg);
                 }
                 e.barrier();

@@ -68,7 +68,7 @@ Missing weights are **automatically downloaded on first run** (resumable via sys
 
 ## Build & Usage
 
-Requires macOS on Apple Silicon with Metal 4 (M5 neural accelerators are used for prefill GEMMs and prefill attention).
+Requires macOS on Apple Silicon with Metal 4. Dense prefill has layout-checked register epilogues for the M5 four-wide and M4 pair-wide tensor accumulator layouts; other layouts use the slower path. Persona prefill uses the fallback on the pair-wide layout. The 256K sparse pool, batched engine, and disk expert offloader still require the M5 layout.
 
 ```sh
 # 1. Build the core engine (this repo)
@@ -163,7 +163,7 @@ Inside `inkling-ikv tui`, use `/shadow` to inspect `.shadow-ikv/` compile status
 | `--max-mem GB` | Hard cap on batch working GPU memory in GiB |
 | `--system TEXT` / `--hide-thinking` / `--raw` | System prompt / hide reasoning / skip chat template |
 
-Environment overrides: `INK_CHUNK=N` (max prefill batch, default `4096`), `INK_NO_HGEMM=1` (disable register-epilogue tensor GEMM), `INK_NO_TENSOR=1` (simdgroup matrices instead of neural accelerators).
+Environment overrides: `INK_CHUNK=N` (max prefill batch, default `4096`), `INK_NO_HGEMM=1` (disable optimized register-epilogue prefill), `INK_NO_TENSOR=1` (simdgroup matrices instead of neural accelerators). On the tested 32 GB M4, a 777-token dense prefill measured 265 tok/s with the pair-wide path and 202 tok/s with the fallback from the same build; this is one local workload, not the M5 benchmark below.
 
 ---
 

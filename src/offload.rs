@@ -2802,6 +2802,7 @@ fn format_ram_tag(r: RamStats) -> String {
 /// 6. Bit-exactness verification (`B = 8` offloaded vs resident `BatchEngine`, run last so resident never pollutes `mincore`!).
 pub fn run_bench_offload(eng: &Engine, policy: &str, max_mem_gb: Option<f64>) {
     assert!(eng.hgemm, "disk expert offloader requires the M5 fp16 tensor path (hgemm)");
+    assert!(!eng.m4_layout, "disk expert offloader has not been validated for the pair-wide tensor layout");
 
     let policies: Vec<OffloadPolicy> = match policy.trim().to_ascii_lowercase().as_str() {
         "" | "all" | "sweep" | "auto" => vec![OffloadPolicy::PreludeCoda, OffloadPolicy::All24],
