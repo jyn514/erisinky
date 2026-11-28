@@ -12,6 +12,19 @@ pub type Buf = Retained<ProtocolObject<dyn MTLBuffer>>;
 pub type Pso = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 pub type CmdBuf = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
 
+pub fn wait_for_gpu(cb: &CmdBuf, operation: &str) -> Result<(), String> {
+    cb.waitUntilCompleted();
+    let status = cb.status();
+    if status == MTLCommandBufferStatus::Completed {
+        return Ok(());
+    }
+    let detail = cb.error().map_or_else(
+        || format!("command buffer status {status:?}"),
+        |error| error.localizedDescription().to_string(),
+    );
+    Err(format!("Metal {operation} failed: {detail}"))
+}
+
 pub struct Gpu {
     pub dev: Retained<ProtocolObject<dyn MTLDevice>>,
     pub queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
