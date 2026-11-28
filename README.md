@@ -12,8 +12,8 @@ Beyond stock dense inference (**63 tok/s** decode, **2,200 tok/s** prefill on M5
 
 Because Inkling 2 Mini has **no RoPE** on its 8 global full-attention layers and uses a **1,024-token sliding window** on the other 40 layers, two orthogonal techniques stack cleanly on top of the base engine:
 
-1. **Pre-processed `.ikv` files ([`inkling-ikv`](https://github.com/Eriskii/inkling-ikv)):** Compile workspace files or document archives into content-hashed, 4 KiB-aligned KV cartridges offline or while the GPU is idle (e.g., during builds or while you read). When an agent reads a whole file — or slices it via `sed`, `head`, `tail`, `cat`, or ranged `read_file` — the harness stitches the pre-computed global KV directly into live context at any offset with zero RoPE re-rotation, cutting file-ingestion latency by **14×–99×**. Works on top of *either* Dense FP16 or Sparse KV.
-2. **Live cache compression + sparse paging (`src/kv256k.rs`):** Compresses live global KV with Walsh-Hadamard rotated quantization (`WHT-KV4` = `3.88×` smaller than FP16, `WHT-K3V2` = `6.10×`), tiers cold pages onto NVMe via `F_NOCACHE` (preventing macOS unified-memory bloat), and runs per-token `WHT-2bit-sketch` Top-K sparse paging (`O(N / P)` scan, `9,216` sharp tokens fixed + background centroids). Keeps 256K RAM around `~1–2 GiB` (`~172 MiB` cold-tiered) and stretches single-laptop context to **1M–10M tokens**. Works on top of *either* raw prefill or `.ikv`.
+1. **Pre-processed `.ikv` files ([`inkling-ikv`](https://github.com/Eriskii/inkling-ikv)):** Compile workspace files or document archives into content-hashed, 4 KiB-aligned KV cartridges offline or while the GPU is idle (e.g., during builds or while you read). In that companion harness, whole-file reads and slices through `sed`, `head`, `tail`, `cat`, or ranged `read_file` can stitch pre-computed global KV into live context at any offset with zero RoPE re-rotation, cutting file-ingestion latency by **14×–99×** in its reported tests. Its cartridges work with Dense FP16 or Sparse KV; Pinky's Pi integration uses Sparse KV and admits complete `read` tool results only.
+2. **Live cache compression + sparse paging (`src/kv256k.rs`):** Compresses live global KV with Walsh-Hadamard rotated quantization (`WHT-KV4` = `3.88×` smaller than FP16, `WHT-K3V2` = `6.10×`), tiers cold pages onto NVMe via `F_NOCACHE` (preventing macOS unified-memory bloat), and runs per-token `WHT-2bit-sketch` Top-K sparse paging (`O(N / P)` scan, `9,216` sharp tokens fixed + background centroids). On the reported 48 GB Mac benchmarks, it keeps 256K RAM around `~1–2 GiB` (`~172 MiB` cold-tiered) and runs 1M–10M-token needle tests. Works on top of *either* raw prefill or `.ikv`.
 
 ---
 
@@ -52,7 +52,7 @@ Not every workload benefits from every lever. Use this guide to pick the right m
 
 ## Build & Usage
 
-The proposed Pi-compatible server is specified in [docs/pi-server-spec.md](docs/pi-server-spec.md); it is not implemented by the current `serve` command.
+The Pi-compatible server lives in the sibling `pinky` checkout; see its README for startup and Pi configuration, and [docs/pi-server-spec.md](docs/pi-server-spec.md) for the protocol and inference contract. This repo's `serve` command runs the separate Multi-Stream WebUI.
 
 Requires macOS on Apple Silicon with Metal 4. Dense prefill, batched inference, the 256K sparse pool, and disk expert offloading have register epilogues for the M5 four-wide and M4 pair-wide tensor accumulator layouts. Other layouts use the slower dense path. Persona prefill still uses the fallback on the pair-wide layout; its pair kernel has not been checked with an adapter.
 

@@ -1,33 +1,51 @@
-# Inkling server for Pi — provisional specification
+# Inkling server for Pi
 
 ## Purpose and status
 
-Run Pi against Inkling 2 Mini on one Apple Silicon machine, using erisinky for inference. Pi owns the transcript and executes tools. A new server command in `inkling-ikv` translates Pi requests, queues work, and selects a retained model session; erisinky holds that session's live KV and convolution state. Pi connects through an OpenAI Chat Completions model entry; retained sessions also require the affinity settings below. The server recognizes reusable file-read results from the tool calls and results already in each request.
+Run Pi against Inkling 2 Mini on one Apple Silicon machine, using erisinky for inference. Pi owns the transcript and executes tools. The sibling `pinky` service translates Pi requests, queues work, and selects a retained model session; erisinky holds that session's live KV and convolution state. Pi connects through an OpenAI Chat Completions model entry; retained sessions also require the affinity settings below. Pinky recognizes reusable file-read results from the tool calls and results already in each request.
 
-The Pi protocol and ownership boundaries are selected. The sparse pool and `.ikv` are candidate inference and cache paths until they pass the Pi integration checks below; this is not an implementation claim. Tool-call handling, session reuse, and cache payoff still need end-to-end checks. The local checkout contains the `Q4_K_M` GGUF and a vision projector. The M4 pair-wide layout runs dense inference and a two-session `Kv256kPool` decode check (`src/engine.rs`, `src/kv256k.rs`); a short companion `.ikv` pack and sparse mount also completed on this machine.
+At drafting time, local checks covered dense inference, two-session `Kv256kPool` decoding, and a short companion `.ikv` pack and sparse mount on the M4.
+The implementation uses the `Q4_K_M` GGUF, the M4 pair-wide layout, and the sparse pool.
+The integration report below records real Pi runs and the limits of that evidence.
 
 ```text
 [EXISTING] Pi: transcript and tool execution
       |
       | Chat Completions requests and streamed replies
       v
-[NEW] Pi server command in inkling-ikv
+[NEW] Pinky server
       | Translates messages, queues requests, selects sessions
       |
       +--> [EXISTING] erisinky
       |    One Engine and Kv256kPool; live Kv256kSession per conversation
       |
-      +--> [EXISTING] inkling-ikv cartridge code
+      +--> [EXISTING] cartridge code copied from inkling-ikv
            Packs text and mounts it into the selected session
 ```
+
+## Build and run Pinky
+
+Pinky builds against this erisinky tree through a sibling path dependency. Download the selected GGUF separately and place it under `pinky/models/`.
+
+```sh
+cd ../pinky
+cargo run --release --locked -- serve-pi \
+  --model ./models/Inkling-2-Mini-Q4_K_M.gguf \
+  --context-limit 32768
+```
+
+The Pinky README has the Pi provider entry.
+It selects `inkling/inkling-2-mini` at `http://127.0.0.1:8910/v1`.
+The server validates every request's model ID against its single startup model before rendering, so live prefix comparisons share that fixed model identity.
+See [Pi server acceptance](pi-server-acceptance.md) for the integration results and measured limits.
 
 ## Inputs and ownership
 
 - The operator supplies one GGUF path at startup. The server loads that model once and fails startup with the path and OS error if it cannot open it. It does not download weights. The 69.4 GB shown for the [LM Studio repository](https://huggingface.co/lmstudio-community/Inkling-2-Mini-GGUF/tree/main) is the sum of its files; its `Q4_K_M` GGUF is 17.5 GB.
 - Erisinky provides the tokenizer and owns weights, prefill, decode, sampling, and live KV and convolution state. The server renders messages in Inkling's format, calls that tokenizer, and records the resulting token IDs for exact-prefix checks. The selected sparse path already has `Kv256kPool` and `Kv256kSession` (`src/kv256k.rs`); the first server retains these sessions in memory and does not require a new erisinky snapshot API. The dense `Engine::snapshot` omits full-attention KV (`src/engine.rs`) and is not used for session retention.
 - Pi owns its transcript, tool definitions, tool execution, and tool-result text. The server never runs a Pi tool or edits Pi's transcript.
-- The new server command in `inkling-ikv` owns HTTP translation, a queue, the mapping from Pi session identity to `Kv256kSession`, and the exact rendered tokens used to decide reuse. It calls erisinky for model work; it does not copy KV or convolution buffers. It accepts tool calls from the model and returns them to Pi without executing them.
-- Existing `inkling-ikv` code owns cartridge packing, validation, and mounting. Its packer accepts token IDs, and its sparse mount takes a `Kv256kPool` and the selected `Kv256kSession`. The current TUI worker keeps one conversation and runs its own tools, so the new server does not use that worker loop. Its native output parser may be shared after extraction, but the cartridge format needs no rewrite ([source](https://github.com/Eriskii/inkling-ikv)). This document lives here because erisinky supplies the inference and session contracts.
+- Pinky owns HTTP translation, a queue, the mapping from Pi session identity to `Kv256kSession`, and the exact rendered tokens used to decide reuse. It calls erisinky for model work; it does not copy KV or convolution buffers. It accepts tool calls from the model and returns them to Pi without executing them.
+- Pinky contains cartridge packing, validation, and mounting code derived from `inkling-ikv` commit `ab18bc6d7a9e3e7bb5f237dd9853fc71407801ae` ([source](https://github.com/Eriskii/inkling-ikv)). Its packer accepts token IDs, and its sparse mount takes a `Kv256kPool` and the selected `Kv256kSession`. The `inkling-ikv` TUI worker keeps one conversation and runs its own tools; Pinky does not use that worker loop. This document lives here because erisinky supplies the inference and session contracts.
 
 ## Client contract
 
@@ -43,14 +61,14 @@ For `tool_choice`, support omitted/`auto` and `none`. A named forced choice rema
 
 ## Request path and scheduling
 
-1. Validate and render the complete request before scheduling GPU work. Include model identity, tool declarations, reasoning setting, and message content in the rendered token sequence.
+1. Validate the request's model ID against the loaded model before scheduling GPU work. Render tool declarations, reasoning setting, and message content as the token sequence for that model.
 2. For the `x-session-affinity` identity, compare the new rendered tokens with the retained session's tokens. Reuse the live `Kv256kSession` only when its tokens are an **exact prefix** of the request; otherwise release that session and replay the request from the start. Track any generated token awaiting prefill separately from tokens already committed to KV, as the existing single-conversation harness does. A token count alone cannot establish a match. No older checkpoints or cross-session prefix lookup are required. Exact matching does not imply numerical identity with dense raw prefill: sparse KV compression or an earlier `.ikv` mount may already have changed the state.
 3. Process eligible `.ikv` spans in message order after the exact prefix. For each span, prefill preceding ordinary tokens, mount the cartridge for the matching tool-result text, then continue with later tokens or spans. This reuse is **approximate** because the cartridge was produced under a different prefix. If the cartridge is missing, stale, invalid, or unsuitable at that position, prefill the original text.
 4. Generate the response, stream it to the client, and retain a resumable state for future exact-prefix matches.
 
 Multiple clients may hold distinct conversations and wait in the queue. One engine performs one generation or cartridge-pack operation at a time; queued requests use arrival order and take priority over packing. Packing runs only while no request is queued and yields at a safe chunk boundary when a request arrives. Network reads and SSE writes must not hold the engine idle unnecessarily. A disconnected queued request is removed. An active cancellation stops at a safe generation boundary and publishes no reusable state from an incomplete turn.
 
-Use one `Kv256kPool` for the loaded model and one live `Kv256kSession` per retained Pi identity: the pool allocates across multiple sessions, and the companion `.ikv` mount path already targets it (`src/kv256k.rs`, [companion source](https://github.com/Eriskii/inkling-ikv)). The server records each session's rendered tokens and pending generated token; erisinky keeps its KV pages, sliding-window pages, and convolution slot. Size the pool for the configured number of retained sessions even though only one request generates at a time. Never share a live session between Pi identities. An edited transcript or an evicted session is replayed from the start, which preserves separate conversations without a general prefix-cache index.
+Use one `Kv256kPool` for the loaded model and one live `Kv256kSession` per retained Pi identity: the pool allocates across multiple sessions, and Pinky's `.ikv` mount path targets it (`src/kv256k.rs`). The server records each session's rendered tokens and pending generated token; erisinky keeps its KV pages, sliding-window pages, and convolution slot. Size the pool for the configured number of retained sessions even though only one request generates at a time. Never share a live session between Pi identities. An edited transcript or an evicted session is replayed from the start, which preserves separate conversations without a general prefix-cache index.
 
 ## `.ikv` admission and reuse
 
@@ -74,7 +92,9 @@ Local engine check on the 32 GB M4 (2026-11-28): erisinky built offline and load
 
 Local companion check on the 32 GB M4 (2026-11-28): a temporary `inkling-ikv` checkout built against this erisinky source. It packed a 79-token file as KV4, mounted it through the dense `read` command, and answered its marker question correctly. Its sparse TUI compiled a 77-token copy, mounted it into `Kv256kPool` through `/mount`, mounted it again for `read_file`, and answered `ORCHID-73`; the two sparse mount reports were 51.4 and 34.2 ms. A separate raw base-model prompt with one declared `read_file` function emitted a native `read_file` call for the requested path. These short checks establish that the local pack and mount path runs on M4; they do not test the Pi server or repeated-read time savings. Compare sparse long-context logits against a reference before calling that backend validated for the intended workload.
 
-The main `.ikv` integration work is matching the complete tool-result text, scheduling packing, and mounting into the selected Pi session. Check one real repeated file-read task for correct integration and time savings; this is not a general test of whether `.ikv` is useful. Session selection needs precise token accounting but can use existing live sparse sessions; a wrong match is serious, so verify it with interleaved turns, an edited message, cancellation, and a response stopped at the token limit. Streaming tool calls needs Pi protocol checks for partial and malformed native output; the companion TUI already contains a native output parser, which can be reused without its worker loop.
+The [Pi server acceptance report](pi-server-acceptance.md) records end-to-end Pi turns, session isolation, failure cases, and one repeated file-read task against the earlier patched `inkling-ikv` server at 128-token sparse prefill chunks. Pinky now owns that server code and uses 256-token chunks. A 30,808-token, one-completion-token Pinky request completed using 256-token prefill chunks, and the operator reported a working Pi session; the earlier acceptance suite was not rerun against Pinky. The 128-versus-256 timing comparison cannot establish a speedup because the other server's memory residency was not controlled.
+
+Acceptance conditions for further changes:
 
 - A Pi session backed by the implemented Inkling server completes a plain text turn, a second turn, and a tool call with its result; tool execution occurs in Pi. Check thinking replay, usage trailer, and finish reason in Pi's streaming path.
 - Two interleaved Pi sessions with session-affinity headers produce distinct continuations while the engine executes one request at a time. Editing an earlier message causes full replay for that session. Advancing one session cannot change another's saved state.
@@ -84,4 +104,4 @@ The main `.ikv` integration work is matching the complete tool-result text, sche
 
 ## Deferred decisions
 
-Codex's Responses API, image input, non-streaming Chat Completions, model listing, cross-session prefix lookup, forced named tools, remote access, parallel GPU generations, and on-disk persistence of live conversation states are separate work. The selected Pi version, the exact cartridge eligibility policy, and the session memory budget remain to be fixed by the acceptance checks above.
+Codex's Responses API, image input, non-streaming Chat Completions, model listing, cross-session prefix lookup, forced named tools, remote access, parallel GPU generations, and on-disk persistence of live conversation states are separate work.
