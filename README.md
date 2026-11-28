@@ -54,7 +54,7 @@ Not every workload benefits from every lever. Use this guide to pick the right m
 
 The proposed Pi-compatible server is specified in [docs/pi-server-spec.md](docs/pi-server-spec.md); it is not implemented by the current `serve` command.
 
-Requires macOS on Apple Silicon with Metal 4. Dense prefill has layout-checked register epilogues for the M5 four-wide and M4 pair-wide tensor accumulator layouts; other layouts use the slower path. Persona prefill uses the fallback on the pair-wide layout. The 256K sparse pool, batched engine, and disk expert offloader still require the M5 layout.
+Requires macOS on Apple Silicon with Metal 4. Dense prefill, batched inference, the 256K sparse pool, and disk expert offloading have register epilogues for the M5 four-wide and M4 pair-wide tensor accumulator layouts. Other layouts use the slower dense path. Persona prefill still uses the fallback on the pair-wide layout; its pair kernel has not been checked with an adapter.
 
 ```sh
 # 1. Build the core engine (this repo)

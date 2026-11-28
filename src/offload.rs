@@ -1125,7 +1125,7 @@ fn encode_layer_pre_moe(
     }
     be.gemm_h(e, C_QKV, &hs, b_len);
 
-    // 3. Slot-major paged decode attention (with M5 neural-accelerator shared-prefix cascade when prefix visible)
+    // 3. Slot-major paged decode attention (with tensor-accelerated shared-prefix cascade when prefix visible)
     let (is_swa, slot_idx) = eng.slot_kind[slot];
     let pool_cap = if is_swa { be.pool.swa_cap } else { be.pool.full_cap };
     if is_swa {
@@ -1341,7 +1341,8 @@ fn encode_layer_post_moe(
                 beta: eng.situ_beta,
                 lbeta: eng.situ_lbeta,
             };
-            e.pso(&eng.gpu.pso(name));
+            let name = if eng.m4_layout && c < 2 { std::borrow::Cow::Owned(format!("{name}_pair")) } else { std::borrow::Cow::Borrowed(name) };
+            e.pso(&eng.gpu.pso(&name));
             e.bytes(&g, 5);
             e.dispatch_indirect(&be.act, (d.ind as usize + c * 4) * 4, tg);
         }
@@ -1368,7 +1369,8 @@ fn encode_layer_post_moe(
                 beta: 0.0,
                 lbeta: 0.0,
             };
-            e.pso(&eng.gpu.pso(name));
+            let name = if eng.m4_layout && c < 2 { std::borrow::Cow::Owned(format!("{name}_pair")) } else { std::borrow::Cow::Borrowed(name) };
+            e.pso(&eng.gpu.pso(&name));
             e.bytes(&dn, 5);
             e.dispatch_indirect(&be.act, (d.ind as usize + (NTC_B + c) * 4) * 4, tg);
         }
@@ -2254,7 +2256,7 @@ impl MacroPackKernels {
 }
 
 /// Build a compact synthetic shared `PrefixCache` (without touching offloaded mmap weights!) for realistic
-/// M5 neural-accelerator FlashDecoding cascade attention in Mode C (`pre_len = 64` or `128`).
+/// Tensor-accelerated FlashDecoding cascade attention in Mode C (`pre_len = 64` or `128`).
 fn build_synthetic_prefix(eng: &Engine, pre_len: usize) -> PrefixCache {
     let pre_swa_n = pre_len.min(EXT);
     let pre_swa_p0 = pre_len - pre_swa_n;
@@ -2801,8 +2803,7 @@ fn format_ram_tag(r: RamStats) -> String {
 /// 5. Mode C Layer-Pipelined Macro-Batching sweep (`B_macro = 512, 1024, 2048, 4096`, `B_micro = 256`).
 /// 6. Bit-exactness verification (`B = 8` offloaded vs resident `BatchEngine`, run last so resident never pollutes `mincore`!).
 pub fn run_bench_offload(eng: &Engine, policy: &str, max_mem_gb: Option<f64>) {
-    assert!(eng.hgemm, "disk expert offloader requires the M5 fp16 tensor path (hgemm)");
-    assert!(!eng.m4_layout, "disk expert offloader has not been validated for the pair-wide tensor layout");
+    assert!(eng.hgemm, "disk expert offloader requires a supported fp16 tensor layout (hgemm)");
 
     let policies: Vec<OffloadPolicy> = match policy.trim().to_ascii_lowercase().as_str() {
         "" | "all" | "sweep" | "auto" => vec![OffloadPolicy::PreludeCoda, OffloadPolicy::All24],
