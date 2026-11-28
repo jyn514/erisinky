@@ -953,7 +953,7 @@ fn kl_and_diff(a: &[f32], b: &[f32], cap: f32) -> (usize, usize, f32, f32) {
 }
 
 pub fn run_persona_check(model: &str, eris_path: &str, ziz_path: &str, ctx: usize) {
-    let eng = Engine::load(model, ctx);
+    let mut eng = Engine::load(model, ctx);
     let tk = Tokenizer::load(&eng.g);
 
     let prompt_str = "<|message_system|><|content_text|>[Discord DM with a friend · 2026-11-26]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>friend: hey what are you working on today? tell me about your setup<|end_message|><|message_model|><|content_text|>";
@@ -1326,7 +1326,7 @@ pub fn run_persona_serve(
     port: u16,
     ctx: usize,
 ) {
-    let eng = Engine::load(model, ctx);
+    let mut eng = Engine::load(model, ctx);
     let tk = Tokenizer::load(&eng.g);
 
     let ad0 = if !eris_path.is_empty() && Path::new(eris_path).exists() {
