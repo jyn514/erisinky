@@ -29,6 +29,7 @@ pub const N_FULL: usize = 8;
 pub const CS_SEQ_ELEMS: usize = N_SLOT * NCH * 3; // 48 * 6656 * 3 = 958,464 elements (~1.83 MiB in fp16!)
 pub const KV_PAGE_SUM_BYTES: usize = 528;  // sizeof(KvPageSummary) in batch_opt.metal (legacy Quest)
 pub const KV_PAGE_WHT2_BYTES: usize = 416; // sizeof(KvPageWht2) in batch_opt.metal (8x16-tok WHT-2bit sketches + WHT-4bit centroids)
+const SESSION_CHECKPOINT_SWAP_ID: usize = usize::MAX;
 pub const WHT2_NSUB: usize = 8;
 pub const CHUNK_SCORE_SUB: usize = 16;     // queries grouped per union Top-K retrieval in k_score_chunk_pages_wht2
 pub const SWA_INNER_BLKS: usize = 9;       // 9 x 32 = 257..288 newest SWA tokens (always covers d in 0..=256!)
@@ -2324,6 +2325,7 @@ impl SparseMetaLayout {
     }
 }
 
+#[derive(Clone)]
 pub struct Kv256kSession {
     pub id: usize,
     pub pos: usize,
@@ -2401,6 +2403,14 @@ impl Kv256kSession {
     pub fn clear_pinned_pages(&mut self) {
         self.pinned_pages.clear();
     }
+}
+
+/// One recoverable state per pool. The live SWA, convolution, and summary data
+/// reside in the pool's swap file; only the mutable full-KV tail is held here.
+pub struct Kv256kCheckpoint {
+    saved: Kv256kSession,
+    tail_payload: Vec<u8>,
+    tail_scales: Vec<u8>,
 }
 
 /// Dedicated zero-corruption staging buffers (~6.7 MiB) for Sparse 256K speculative verification (chain & tree!).
@@ -3029,6 +3039,107 @@ impl<'a> Kv256kPool<'a> {
         for pid in hot_pids { self.lru.unpin(pid); }
         sess.pos = n_toks;
         sess.next_tok = next_tok;
+        Ok(())
+    }
+
+    /// Save a session before mutating it for a request. Only one checkpoint may
+    /// be live per pool; the next save replaces the reserved swap record.
+    pub fn checkpoint_session(&mut self, sess: &Kv256kSession) -> Result<Kv256kCheckpoint, String> {
+        if !self.cfg.use_tiered_swa {
+            return Err("session checkpoint requires tiered SWA".into());
+        }
+        let cs = sess.cs_slot.ok_or("cannot checkpoint an empty session")?;
+        let mut tail_payload = Vec::new();
+        let mut tail_scales = Vec::new();
+        if sess.pos % self.cfg.page_toks != 0 {
+            let lid = sess.logical_pages[sess.pos / self.cfg.page_toks];
+            self.lru.demand_fetch_batch(&[lid], &mut self.cold, &self.kv_comp, &self.kv_scales)?;
+            let pid = self.lru.peek_hot(lid).ok_or("checkpoint tail page is missing")?;
+            let payload_bytes = NKV * self.cfg.page_toks * kv_pair_payload_bytes(self.cfg.kv_bits);
+            let scale_bytes = 2 * NKV * self.cfg.page_toks * 2;
+            for slot in 0..N_FULL {
+                let index = slot * self.lru.hot_cap + pid as usize;
+                unsafe {
+                    let payload = (self.kv_comp.contents().as_ptr() as *const u8).add(index * payload_bytes);
+                    let scales = (self.kv_scales.contents().as_ptr() as *const u8).add(index * scale_bytes);
+                    tail_payload.extend_from_slice(std::slice::from_raw_parts(payload, payload_bytes));
+                    tail_scales.extend_from_slice(std::slice::from_raw_parts(scales, scale_bytes));
+                }
+            }
+        }
+        let sums: Vec<u32> = sess.sum_pages.iter().copied().filter(|&p| p != u32::MAX).collect();
+        let sum_bytes = if self.cfg.use_wht2_sketch { KV_PAGE_WHT2_BYTES } else { KV_PAGE_SUM_BYTES };
+        self.swap.swap_out_tiered(
+            SESSION_CHECKPOINT_SWAP_ID, &self.swa_inner, &self.swa_inner_sc, self.swa_inner_cap,
+            &sess.swa_pages, self.cfg.swa_inner_fp16,
+            &self.swa_outer_comp, &self.swa_outer_sc, self.swa_outer_cap, &sess.swa_outer_pages,
+            &self.cs_pool_hcs, cs, self.cfg.max_active_batch,
+            &self.kv_sum, self.cfg.sum_pool_pages, &sums, sum_bytes,
+        )?;
+        Ok(Kv256kCheckpoint { saved: sess.clone(), tail_payload, tail_scales })
+    }
+
+    /// Restore an interrupted request without replaying the earlier transcript.
+    /// A request that reset the session cannot be rolled back this way.
+    pub fn rollback_session(&mut self, sess: &mut Kv256kSession, checkpoint: Kv256kCheckpoint) -> Result<(), String> {
+        let old = &checkpoint.saved;
+        if sess.cs_slot != old.cs_slot
+            || !sess.swa_pages.starts_with(&old.swa_pages)
+            || !sess.swa_outer_pages.starts_with(&old.swa_outer_pages)
+            || !sess.logical_pages.starts_with(&old.logical_pages)
+            || old.sum_pages.iter().zip(&sess.sum_pages).any(|(&before, &after)| before != u32::MAX && before != after)
+            || old.page_hashes.iter().zip(&sess.page_hashes).any(|(&before, &after)| before.is_some() && before != after)
+        {
+            return Err("session resources changed before rollback".into());
+        }
+        let sums: Vec<u32> = old.sum_pages.iter().copied().filter(|&p| p != u32::MAX).collect();
+        let sum_bytes = if self.cfg.use_wht2_sketch { KV_PAGE_WHT2_BYTES } else { KV_PAGE_SUM_BYTES };
+        self.swap.swap_in_tiered(
+            SESSION_CHECKPOINT_SWAP_ID, &self.swa_inner, &self.swa_inner_sc, self.swa_inner_cap,
+            &old.swa_pages, self.cfg.swa_inner_fp16,
+            &self.swa_outer_comp, &self.swa_outer_sc, self.swa_outer_cap, &old.swa_outer_pages,
+            &self.cs_pool_hcs, old.cs_slot.unwrap(), self.cfg.max_active_batch,
+            &self.kv_sum, self.cfg.sum_pool_pages, &sums, sum_bytes,
+        )?;
+        if !checkpoint.tail_payload.is_empty() {
+            let lid = old.logical_pages[old.pos / self.cfg.page_toks];
+            self.lru.demand_fetch_batch(&[lid], &mut self.cold, &self.kv_comp, &self.kv_scales)?;
+            let pid = self.lru.peek_hot(lid).ok_or("rollback tail page is missing")?;
+            let payload_bytes = checkpoint.tail_payload.len() / N_FULL;
+            let scale_bytes = checkpoint.tail_scales.len() / N_FULL;
+            for slot in 0..N_FULL {
+                let index = slot * self.lru.hot_cap + pid as usize;
+                unsafe {
+                    let payload = (self.kv_comp.contents().as_ptr() as *mut u8).add(index * payload_bytes);
+                    let scales = (self.kv_scales.contents().as_ptr() as *mut u8).add(index * scale_bytes);
+                    std::ptr::copy_nonoverlapping(checkpoint.tail_payload.as_ptr().add(slot * payload_bytes), payload, payload_bytes);
+                    std::ptr::copy_nonoverlapping(checkpoint.tail_scales.as_ptr().add(slot * scale_bytes), scales, scale_bytes);
+                }
+            }
+            self.lru.mark_dirty(pid);
+        }
+        for (i, &spid) in sess.sum_pages.iter().enumerate() {
+            if spid != u32::MAX && old.sum_pages.get(i).copied().unwrap_or(u32::MAX) == u32::MAX {
+                self.free_sum_page(spid);
+            }
+        }
+        for (i, &hash) in sess.page_hashes.iter().enumerate() {
+            if let Some(hash) = hash {
+                if old.page_hashes.get(i).copied().flatten() != Some(hash) {
+                    self.radix.release(hash);
+                }
+            }
+        }
+        for &lid in &sess.logical_pages[old.logical_pages.len()..] {
+            self.lru.free_logical(lid, &mut self.cold);
+        }
+        for &pid in &sess.swa_pages[old.swa_pages.len()..] {
+            self.free_swa_page(pid);
+        }
+        for &pid in &sess.swa_outer_pages[old.swa_outer_pages.len()..] {
+            self.free_swa_outer_page(pid);
+        }
+        *sess = checkpoint.saved;
         Ok(())
     }
 
