@@ -49,7 +49,7 @@ options:
   --slow, --no-fast disable --fast and run the unmodified exact 3-pass lossless Inkling 2 Mini baseline
   --spec            enable lossless DSpark + SAM speculative decoding (default models/mtp.safetensors)
   --dspark PATH     path to DSpark mtp.safetensors drafter (implies --spec)
-  --spec-k N        speculative draft tokens per step: 0 = M5 Pro cost-aware auto (default), 1..=7 = fixed
+  --spec-k N        draft tokens per step: dense --fast defaults to 2, 0 = adaptive, 1..=7 = fixed
   --dspark-bf16     keep DSpark draft linear weights in BF16 instead of Q8_32
   --turbo MODE      Turbo preset (implies --spec): lossless | ws3p | ws2p | ws2p-clean | safe | balanced | fast | max
   --think-compress F     Mechanistic Thinking-Only L17 compression scale (0.0 = off; default 5.0 under --fast)
@@ -111,7 +111,7 @@ struct Opts {
     eris: String, ziz: String, webui: String, contexts: String, policy: String, subtest: String,
     kv_bits: u32, topk_pages: usize,
     dspark: String, dspark_on: bool, dspark_set: bool, spec_k: usize, dspark_bf16: bool, no_spec: bool,
-    fast: bool, fast_explicit: bool, spec_explicit: bool,
+    fast: bool, fast_explicit: bool, spec_explicit: bool, spec_k_set: bool,
     think_compress: f32, think_compress_set: bool, think_compress_dir: Option<String>, think_compress_coda: bool,
     turbo: String, spec_relax: Option<f32>, spec_ears: Option<f32>, spec_typical: Option<(f32, f32)>, spec_min_p: Option<f32>,
     draft_temp: Option<f32>, moe_topk: Option<u8>, moe_budget: Option<u8>, moe_pin_k: Option<u8>,
@@ -135,7 +135,7 @@ fn parse() -> (String, Opts) {
                        contexts: "/Users/eris/Documents/Programming/Projects/ErisLLM/data/dataset/contexts.json".into(),
                        policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64,
                        dspark: String::new(), dspark_on: false, dspark_set: false, spec_k: 0, dspark_bf16: false, no_spec: false,
-                       fast: true, fast_explicit: false, spec_explicit: false,
+                       fast: true, fast_explicit: false, spec_explicit: false, spec_k_set: false,
                        think_compress: 0.0, think_compress_set: false, think_compress_dir: None, think_compress_coda: false,
                        turbo: String::new(), spec_relax: None, spec_ears: None, spec_typical: None, spec_min_p: None,
                        draft_temp: None, moe_topk: None, moe_budget: None, moe_pin_k: None,
@@ -160,7 +160,7 @@ fn parse() -> (String, Opts) {
             "--dspark" => { o.dspark = v(); o.dspark_on = true; o.dspark_set = true; o.spec_explicit = true; }
             "--spec" => { o.dspark_on = true; o.spec_explicit = true; }
             "--no-spec" => { o.dspark_on = false; o.spec_explicit = false; o.no_spec = true; }
-            "--spec-k" => o.spec_k = v().parse().expect("spec-k"),
+            "--spec-k" => { o.spec_k = v().parse().expect("spec-k"); o.spec_k_set = true; }
             "--dspark-bf16" => o.dspark_bf16 = true,
             "--turbo" => { o.turbo = v(); o.dspark_on = true; o.spec_explicit = true; }
             "--think-compress" => { o.think_compress = v().parse().expect("think-compress"); o.think_compress_set = true; }
@@ -477,13 +477,16 @@ fn apply_loopcd_opts(o: &Opts, eng: &Engine) -> String {
     cfg.tag()
 }
 
-fn apply_fast_defaults(o: &mut Opts) {
+fn apply_fast_defaults(o: &mut Opts, default_spec_k: usize) {
     if !o.fast {
         return;
     }
     if !o.spec_explicit {
         o.dspark_on = true;
         o.turbo = "ws3p".to_string();
+        if !o.spec_k_set {
+            o.spec_k = default_spec_k;
+        }
     }
     if !o.think_compress_set {
         o.think_compress = 5.0;
@@ -1249,12 +1252,12 @@ fn main() {
             }
         }
         "run" => {
-            apply_fast_defaults(&mut o);
+            apply_fast_defaults(&mut o, 2);
             ensure_dspark_if_enabled(&mut o);
             run(&o);
         }
         "chat" => {
-            apply_fast_defaults(&mut o);
+            apply_fast_defaults(&mut o, 2);
             ensure_dspark_if_enabled(&mut o);
             chat(&o);
         }
@@ -1264,13 +1267,13 @@ fn main() {
         "persona-check" => persona::run_persona_check(&o.model, &o.eris, &o.ziz, o.ctx),
         "bench" => {
             if o.fast_explicit {
-                apply_fast_defaults(&mut o);
+                apply_fast_defaults(&mut o, 2);
             }
             ensure_dspark_if_enabled(&mut o);
             bench(&o);
         }
         "batch" => {
-            if o.fast_explicit { apply_fast_defaults(&mut o); }
+            if o.fast_explicit { apply_fast_defaults(&mut o, 0); }
             let first_b: usize = o.batch.split(',').next().and_then(|s| s.trim().parse().ok()).unwrap_or(64);
             let explicit_spec = o.dspark_set || std::env::args().any(|a| a == "--spec" || a == "--dspark");
             let want_spec = !o.no_spec && (explicit_spec || (o.fast_explicit && first_b <= 64));
@@ -1279,7 +1282,7 @@ fn main() {
             run_batch(&o);
         }
         "bench-batch" => {
-            if o.fast_explicit { apply_fast_defaults(&mut o); }
+            if o.fast_explicit { apply_fast_defaults(&mut o, 0); }
             let explicit_spec = o.dspark_set || std::env::args().any(|a| a == "--spec" || a == "--dspark");
             let want_spec = !o.no_spec && (explicit_spec || o.fast_explicit);
             if want_spec { o.dspark_on = true; ensure_dspark_if_enabled(&mut o); }
