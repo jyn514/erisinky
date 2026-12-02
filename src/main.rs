@@ -2851,7 +2851,7 @@ fn run_bench_verify(o: &Opts) {
         let lid = pool.radix.alloc_logical_id();
         let pid = pool.lru.alloc_for_logical(lid, false, true, &mut pool.cold, &pool.kv_comp, &pool.kv_scales).expect("alloc page");
         let spid = pool.alloc_sum_page().expect("alloc sum");
-        pool.summarize_completed_page(pid, spid, 64);
+        pool.summarize_completed_page(pid, spid, 64).expect("summarize page");
         sess.logical_pages.push(lid);
         sess.sum_pages.push(spid);
         sess.page_hashes.push(None);

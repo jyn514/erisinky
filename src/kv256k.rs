@@ -2795,7 +2795,7 @@ impl<'a> Kv256kPool<'a> {
 
     /// Summarize a newly completed compressed full page across all 8 full slots on the GPU
     /// (using `k_page_summarize_wht2` when `use_wht2_sketch == true`, else legacy `k_page_summarize_kv`).
-    pub fn summarize_completed_page(&mut self, hot_pid: u32, spid: u32, count: u32) {
+    pub fn summarize_completed_page(&mut self, hot_pid: u32, spid: u32, count: u32) -> Result<(), String> {
         let mp = self.meta[1].contents().as_ptr() as *mut u32;
         unsafe {
             *mp.add(0) = hot_pid;
@@ -2826,7 +2826,7 @@ impl<'a> Kv256kPool<'a> {
         e.dispatch((1, NKV, N_FULL), 128);
         e.end();
         cb.commit();
-        cb.waitUntilCompleted();
+        wait_for_gpu(&cb, "sparse page summary")
     }
 
     /// Load a live session's complete post-prefill state (`0..n_toks`) directly from `self.eng`'s
@@ -3129,7 +3129,7 @@ impl<'a> Kv256kPool<'a> {
                 e.dispatch((NCH.div_ceil(256), 1, N_SLOT), 256);
                 e.end();
                 cb.commit();
-                cb.waitUntilCompleted();
+                wait_for_gpu(&cb, "cartridge convolution-state mount")?;
             } else {
                 self.zero_cs_slots(&[cs_slot]);
             }
@@ -3152,7 +3152,7 @@ impl<'a> Kv256kPool<'a> {
                 let new_inner_p0 = new_inner_start * KV_BLK;
 
                 let run_grad = |pool: &Kv256kPool, jobs: &[(u32, u32)]| {
-                    if jobs.is_empty() { return; }
+                    if jobs.is_empty() { return Ok(()); }
                     let mp = pool.meta[1].contents().as_ptr() as *mut u32;
                     let src_off = 64u32;
                     let dst_off = 96u32;
@@ -3184,11 +3184,11 @@ impl<'a> Kv256kPool<'a> {
                     e.dispatch((jobs.len() * KV_BLK, NKV, N_SWA), 128);
                     e.end();
                     cb.commit();
-                    cb.waitUntilCompleted();
+                    wait_for_gpu(&cb, "cartridge sliding-window compression")
                 };
 
                 let run_load = |pool: &Kv256kPool, sess: &Kv256kSession, first_p: usize, count: usize, inner_p0: usize| {
-                    if count == 0 { return; }
+                    if count == 0 { return Ok(()); }
                     let mp = pool.meta[1].contents().as_ptr() as *mut u32;
                     let in_off = 0u32;
                     let out_off = 16u32;
@@ -3222,7 +3222,7 @@ impl<'a> Kv256kPool<'a> {
                     e.dispatch((count, NKV, N_SWA), 128);
                     e.end();
                     cb.commit();
-                    cb.waitUntilCompleted();
+                    wait_for_gpu(&cb, "cartridge sliding-window mount")
                 };
 
                 let mut rem_first = swa_src_first_pos;
@@ -3240,25 +3240,25 @@ impl<'a> Kv256kPool<'a> {
                         let jobs: Vec<(u32, u32)> = (old_inner_start..grad_end_blk)
                             .map(|blk| (sess.swa_pages[blk % SWA_INNER_BLKS], sess.swa_outer_pages[blk % SWA_OUTER_BLKS]))
                             .collect();
-                        run_grad(self, &jobs);
+                        run_grad(self, &jobs)?;
                     }
                     // Step 2: Complete & graduate a straddling partial boundary block if it leaves inner
                     if !aligned_end && old_last_blk < new_inner_start {
                         let blk_end = ((old_last_blk + 1) * KV_BLK).min(swa_end);
                         if blk_end > rem_first {
-                            run_load(self, sess, rem_first, blk_end - rem_first, old_last_blk * KV_BLK);
+                            run_load(self, sess, rem_first, blk_end - rem_first, old_last_blk * KV_BLK)?;
                             let job = [(
                                 sess.swa_pages[old_last_blk % SWA_INNER_BLKS],
                                 sess.swa_outer_pages[old_last_blk % SWA_OUTER_BLKS],
                             )];
-                            run_grad(self, &job);
+                            run_grad(self, &job)?;
                             rem_first = blk_end;
                         }
                     }
                 }
                 // Step 3: Load remaining new SWA keys directly into outer/inner rings
                 if swa_end > rem_first {
-                    run_load(self, sess, rem_first, swa_end - rem_first, new_inner_p0);
+                    run_load(self, sess, rem_first, swa_end - rem_first, new_inner_p0)?;
                 }
             } else {
                 while sess.swa_pages.len() < SWA_RING_BLKS {
@@ -3283,7 +3283,7 @@ impl<'a> Kv256kPool<'a> {
                 e.dispatch((swa_nkeys, NKV, N_SWA), 32);
                 e.end();
                 cb.commit();
-                cb.waitUntilCompleted();
+                wait_for_gpu(&cb, "cartridge sliding-window mount")?;
             }
         }
 
@@ -3343,7 +3343,9 @@ impl<'a> Kv256kPool<'a> {
             }
             e.end();
             cb.commit();
-            cb.waitUntilCompleted();
+            let command = wait_for_gpu(&cb, "cartridge full-attention mount");
+            self.unpin_pids(&hot_pids);
+            command?;
         }
 
         // 4. Summarize every newly completed full page in `first_lp .. (end_pos / pt)` on GPU
@@ -3390,10 +3392,9 @@ impl<'a> Kv256kPool<'a> {
             e.dispatch((n_sum, NKV, N_FULL), 128);
             e.end();
             cb.commit();
-            cb.waitUntilCompleted();
+            wait_for_gpu(&cb, "cartridge page summary")?;
         }
 
-        for pid in hot_pids { self.lru.unpin(pid); }
         sess.pos = end_pos;
         Ok(())
     }
@@ -3722,8 +3723,8 @@ impl<'a> Kv256kPool<'a> {
                 if sess.sum_pages[lp] == u32::MAX {
                     let spid = self.alloc_sum_page()?;
                     let hot_pid = self.lru.peek_hot(sess.logical_pages[lp]).unwrap();
-                    self.summarize_completed_page(hot_pid, spid, pt as u32);
                     sess.sum_pages[lp] = spid;
+                    self.summarize_completed_page(hot_pid, spid, pt as u32)?;
                     let p_start = lp * pt;
                     if p_start >= p0 && p_start + pt <= p0 + t {
                         let h = RadixPageTable::rolling_page_hash(sess.last_prefix_hash, &toks[p_start..p_start + pt]);
@@ -3822,8 +3823,8 @@ impl<'a> Kv256kPool<'a> {
             if lp < sess.sum_pages.len() && sess.sum_pages[lp] == u32::MAX {
                 if let Some(hot_pid) = self.lru.peek_hot(sess.logical_pages[lp]) {
                     let spid = self.alloc_sum_page()?;
-                    self.summarize_completed_page(hot_pid, spid, pt as u32);
                     sess.sum_pages[lp] = spid;
+                    self.summarize_completed_page(hot_pid, spid, pt as u32)?;
                 }
             }
         }
@@ -4244,7 +4245,9 @@ impl<'a> Kv256kPool<'a> {
             }
             e.end();
             cb.commit();
-            cb.waitUntilCompleted();
+            let command = wait_for_gpu(&cb, "sparse append prefill");
+            for pid in pinned_now { self.lru.unpin(pid); }
+            command?;
 
             if let (Some(cb_fn), Some(tb)) = (on_chunk_taps.as_deref_mut(), &chunk_taps_buf) {
                 cb_fn(tb, t, cur_p0);
@@ -4256,12 +4259,11 @@ impl<'a> Kv256kPool<'a> {
                 if sess.sum_pages[lp] == u32::MAX {
                     let spid = self.alloc_sum_page()?;
                     let hot_pid = self.lru.peek_hot(sess.logical_pages[lp]).unwrap();
-                    self.summarize_completed_page(hot_pid, spid, pt as u32);
                     sess.sum_pages[lp] = spid;
+                    self.summarize_completed_page(hot_pid, spid, pt as u32)?;
                 }
             }
 
-            for pid in pinned_now { self.lru.unpin(pid); }
             sess.pos = new_pos;
             off += t;
         }
@@ -6176,8 +6178,9 @@ impl<'a> Kv256kPool<'a> {
         assert!(use_mv || self.da.cap == 1, "step_single_logits requires arena cap == 1");
         let (cb, pinned) = self.encode_decode_step_impl(std::slice::from_mut(sess), 0, 0, 1, 0, false)?;
         cb.commit();
-        cb.waitUntilCompleted();
+        let command = wait_for_gpu(&cb, "sparse decode");
         self.unpin_pids(&pinned);
+        command?;
 
         let nv = self.eng.n_vocab;
         let mut out = vec![0.0f32; nv];
@@ -6208,7 +6211,7 @@ impl<'a> Kv256kPool<'a> {
                 e2.dispatch((1, vc.div_ceil(64), 1), 128);
                 e2.end();
                 cb2.commit();
-                cb2.waitUntilCompleted();
+                wait_for_gpu(&cb2, "sparse logits")?;
                 unsafe {
                     let src = (self.act.contents().as_ptr() as *const f32).add(slice_off as usize);
                     std::ptr::copy_nonoverlapping(src, out.as_mut_ptr().add(v0), vc);
@@ -6224,8 +6227,8 @@ impl<'a> Kv256kPool<'a> {
             if lp < sess.sum_pages.len() && sess.sum_pages[lp] == u32::MAX {
                 if let Some(hot_pid) = self.lru.peek_hot(sess.logical_pages[lp]) {
                     let spid = self.alloc_sum_page()?;
-                    self.summarize_completed_page(hot_pid, spid, pt as u32);
                     sess.sum_pages[lp] = spid;
+                    self.summarize_completed_page(hot_pid, spid, pt as u32)?;
                 }
             }
         }
@@ -6250,8 +6253,9 @@ impl<'a> Kv256kPool<'a> {
             compute_argmax,
         )?;
         cb.commit();
-        cb.waitUntilCompleted();
+        let command = wait_for_gpu(&cb, "sparse decode");
         self.unpin_pids(&pinned);
+        command?;
         let pred = if compute_argmax {
             unsafe { *(self.toks[1].contents().as_ptr() as *const i32) as u32 }
         } else {
@@ -6264,8 +6268,8 @@ impl<'a> Kv256kPool<'a> {
             if lp < sess.sum_pages.len() && sess.sum_pages[lp] == u32::MAX {
                 if let Some(hot_pid) = self.lru.peek_hot(sess.logical_pages[lp]) {
                     let spid = self.alloc_sum_page()?;
-                    self.summarize_completed_page(hot_pid, spid, pt as u32);
                     sess.sum_pages[lp] = spid;
+                    self.summarize_completed_page(hot_pid, spid, pt as u32)?;
                 }
             }
         }
