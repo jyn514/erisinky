@@ -120,6 +120,10 @@ pub struct Cx { e: Enc, cb: Option<CmdBuf> }
 pub static KV8: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// initial capacity (positions) of the K/V buffers; they grow with the context
 const KV_CAP0: usize = 64;
+
+fn dense_kv_capacity(need: usize, limit: usize) -> usize {
+    (need.div_ceil(64) * 64).min(limit)
+}
 /// MoE tile classes of the fp16 prefill path: (kernel, max tokens per tile, threads per threadgroup)
 pub const NTC: usize = 2;
 const MOE_CLS: [(&str, usize, usize); NTC] = [("k_moe_sg8", 128, 256), ("k_moe_sg4", 64, 128)];
@@ -1647,6 +1651,19 @@ impl Engine {
     pub fn kv_bytes(&self) -> usize {
         self.kv_swa.borrow().length() + self.kv_full.borrow().length() + self.tier.as_ref().map_or(0, |t| if t.on.get() { t.stg.borrow().length() } else { 0 })
     }
+    /// Upper bound on additional Metal buffers for reserve(n, false) and ensure_batch(t).
+    /// Counts the replacement buffers while the existing buffers may still be live.
+    pub fn dense_prefill_growth_bytes(&self, n: usize, t: usize) -> usize {
+        let kv_growth = |need: usize, cap: usize, limit: usize, slots: usize| {
+            if need <= cap { return 0; }
+            dense_kv_capacity(need, limit) * slots * 2 * NKV * HD * self.kvb
+        };
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        let swa = kv_growth(n.min(EXT), self.swa_cap.get(), EXT, n_swa);
+        let full = kv_growth(n, self.full_cap.get(), self.max_ctx, N_SLOT - n_swa);
+        let batch = self.batch_arena_for(t).map_or(0, |arena| arena.end as usize * 4);
+        swa + full + batch
+    }
     /// Make room for `n` positions in the K/V cache (no-op if they fit). Nothing may be in flight on the GPU.
     /// Sliding-window layers keep one window (their ring is linear until the context reaches it, so it can grow like the
     /// full-attention rows); `headroom` adds slack for the tokens about to be generated so growth stays rare.
@@ -1658,7 +1675,7 @@ impl Engine {
             // slack for the tokens about to be generated: INK_HEADROOM=a,b -> need/a (at least b positions)
             let (hd, hm) = std::env::var("INK_HEADROOM").ok().and_then(|v| v.split_once(',').map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()))).unwrap_or((16, 0));
             let want = if headroom { need + (need / hd).max(hm) } else { need };
-            let cap = (want.div_ceil(64) * 64).min(limit);
+            let cap = dense_kv_capacity(want, limit);
             let eb = self.kvb;
             let nb = self.gpu.buffer(nslots * 2 * NKV * cap * HD * eb);
             // every (slot, K|V, group) row block moves to its place in the larger layout
@@ -1675,11 +1692,13 @@ impl Engine {
         grow(&self.kv_swa, &self.swa_cap, n.min(EXT), EXT, n_swa);
         grow(&self.kv_full, &self.full_cap, n, self.max_ctx, n_full);
     }
+    fn batch_arena_for(&self, t: usize) -> Option<BArena> {
+        let t = t.div_ceil(64) * 64;
+        (t > self.ba.get().cap).then(|| BArena::new(self.ar.total, t, self.hgemm, self.kvb))
+    }
     /// Allocate (or enlarge) the batch arena for a prefill of `t` tokens. Nothing may be in flight on the GPU.
     pub fn ensure_batch(&self, t: usize) {
-        let t = t.div_ceil(64) * 64;
-        if t <= self.ba.get().cap { return; }
-        let nb = BArena::new(self.ar.total, t, self.hgemm, self.kvb);
+        let Some(nb) = self.batch_arena_for(t) else { return };
         self.realloc_act(nb.end as usize * 4);
         self.ba.set(nb);
     }
