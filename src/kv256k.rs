@@ -2195,6 +2195,11 @@ impl SparseMetaLayout {
     }
 }
 
+enum PrefillInput<'a> {
+    Tokens(&'a [u32]),
+    ImageRows(&'a [f32]),
+}
+
 #[derive(Clone)]
 pub struct Kv256kSession {
     pub id: usize,
@@ -3666,20 +3671,48 @@ impl<'a> Kv256kPool<'a> {
         toks: &[u32],
         chunk_size: usize,
     ) -> Result<Duration, String> {
-        if toks.is_empty() {
+        self.prefill_append_rows(sess, PrefillInput::Tokens(toks), chunk_size)
+    }
+
+    /// Append projected image rows, without applying the text embedding normalization.
+    pub fn prefill_append_image(
+        &mut self,
+        sess: &mut Kv256kSession,
+        rows: &[f32],
+    ) -> Result<Duration, String> {
+        if rows.len() % E != 0 {
+            return Err(format!("expected image rows of width {E}"));
+        }
+        self.prefill_append_rows(sess, PrefillInput::ImageRows(rows), self.cfg.chunk_cap)
+    }
+
+    fn prefill_append_rows(
+        &mut self,
+        sess: &mut Kv256kSession,
+        input: PrefillInput<'_>,
+        chunk_size: usize,
+    ) -> Result<Duration, String> {
+        let len = match input {
+            PrefillInput::Tokens(toks) => toks.len(),
+            PrefillInput::ImageRows(rows) => rows.len() / E,
+        };
+        if len == 0 {
             return Ok(Duration::ZERO);
         }
         if self.cfg.chunk_cap < 64 || !self.cfg.use_tiered_swa {
+            let PrefillInput::Tokens(toks) = input else {
+                return Err("image prefill requires tiered SWA and chunk capacity >= 64".into());
+            };
             let t0 = Instant::now();
             for &tk in toks {
                 self.step_one(sess, tk, false)?;
             }
             return Ok(t0.elapsed());
         }
-        if sess.pos + toks.len() + 2 >= self.cfg.max_ctx {
+        if len >= self.cfg.max_ctx.saturating_sub(sess.pos).saturating_sub(2) {
             return Err(format!(
                 "prefill_append_chunked ({} + {} tok) exceeds max_ctx {}",
-                sess.pos, toks.len(), self.cfg.max_ctx
+                sess.pos, len, self.cfg.max_ctx
             ));
         }
 
@@ -3719,14 +3752,29 @@ impl<'a> Kv256kPool<'a> {
 
         let allow_chunk_topk = std::env::var("INK_KV256K_NO_CHUNK_TOPK").is_err();
         let mut off = 0usize;
-        while off < toks.len() {
-            let t = (toks.len() - off).min(chunk_lim);
+        while off < len {
+            let t = (len - off).min(chunk_lim);
             let cur_p0 = sess.pos;
             let new_pos = cur_p0 + t;
 
-            let tp = self.toks[0].contents().as_ptr() as *mut i32;
-            for (i, &tk) in toks[off..off + t].iter().enumerate() {
-                unsafe { *tp.add(i) = tk as i32; }
+            match input {
+                PrefillInput::Tokens(toks) => {
+                    let tp = self.toks[0].contents().as_ptr() as *mut i32;
+                    for (i, &tk) in toks[off..off + t].iter().enumerate() {
+                        unsafe { *tp.add(i) = tk as i32; }
+                    }
+                }
+                PrefillInput::ImageRows(rows) => {
+                    let source = &rows[off * E..(off + t) * E];
+                    // The previous chunk has completed. The shared activation buffer
+                    // holds t contiguous rows in vector slot 0.
+                    let dest = self.act.contents().as_ptr().cast::<f32>();
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            source.as_ptr(), dest.add(self.da.vec(0) as usize), source.len(),
+                        );
+                    }
+                }
             }
 
             let first_page = cur_p0 / pt;
@@ -3826,17 +3874,19 @@ impl<'a> Kv256kPool<'a> {
             );
 
             let da = &self.da;
-            let ea = EmbedArgs {
-                emb_lo: self.eng.tok_embd.off as u32,
-                emb_hi: (self.eng.tok_embd.off >> 32) as u32,
-                row_bytes: self.eng.tok_embd.row_bytes,
-                norm_off: self.eng.tok_norm,
-                out0: da.vec(0),
-                out1: da.vec(0),
-                tok_index: 0,
-                eps: self.eng.eps,
-            };
-            enc_go(self.eng, &e, 0, C_EMBED, "k_embed", &ea, (t, 1, 1), 256);
+            if matches!(input, PrefillInput::Tokens(_)) {
+                let ea = EmbedArgs {
+                    emb_lo: self.eng.tok_embd.off as u32,
+                    emb_hi: (self.eng.tok_embd.off >> 32) as u32,
+                    row_bytes: self.eng.tok_embd.row_bytes,
+                    norm_off: self.eng.tok_norm,
+                    out0: da.vec(0),
+                    out1: da.vec(0),
+                    tok_index: 0,
+                    eps: self.eng.eps,
+                };
+                enc_go(self.eng, &e, 0, C_EMBED, "k_embed", &ea, (t, 1, 1), 256);
+            }
 
             let mut va = VecAlloc { next: 1, n: B_NVEC };
             let mut blocks: Vec<usize> = Vec::new();
